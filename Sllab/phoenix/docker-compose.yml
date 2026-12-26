@@ -5,7 +5,7 @@ services:
     image: node:20-bookworm
     working_dir: /repo/demo-app
     command: sh -c "npm install && npm run dev"
-    ports: ["127.0.0.1:3000:3000"]
+    ports: ["127.0.0.1:${DEMO_PORT:-3010}:3000"]
     volumes: [".:/repo", "demo_modules:/repo/demo-app/node_modules"]
     environment:
       HOST: 0.0.0.0
