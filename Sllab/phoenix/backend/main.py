@@ -1,8 +1,13 @@
 """Phoenix API. Run: uvicorn main:app   |   Agent token: python main.py token"""
 import json, os, secrets, sys, time
+from pathlib import Path
 import jwt
+from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+
 from analysis.semgrep import TARGET
 from database.models import init, query, log
 from monitoring.receiver import router

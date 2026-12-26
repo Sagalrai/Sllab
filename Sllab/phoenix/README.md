@@ -9,8 +9,7 @@ Needs Docker, Python 3.11+. First-time downloads may take longer than the setup 
 
        docker build -t phoenix-sandbox docker/test-environment
        cd backend && python -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
-       set -a; . ../.env; set +a
-       python main.py token     # paste into PHOENIX_AGENT_TOKEN in ../.env
+       python main.py token     # reads ../.env; paste the token into PHOENIX_AGENT_TOKEN there
        uvicorn main:app --host 0.0.0.0 --port 8000
 
    `--host 0.0.0.0` lets the demo container reach the API. Use a trusted network or firewall port 8000.
