@@ -59,6 +59,13 @@ const statusName = (value = '') => ({
   applied: 'Applied',
   rejected: 'Fix declined',
   not_requested: 'Not requested',
+  confirmed: 'Confirmed issue',
+  potential: 'Possible issue',
+  false_positive: 'Not likely a real issue',
+  unverified: 'Could not verify',
+  repair_proposed: 'Fix waiting for your approval',
+  verification_failed: 'Fix failed testing',
+  verified_fixed: 'Fix approved and applied',
 }[value] || value.replaceAll('_', ' '));
 const severityName = (value = 'high') => value.toLowerCase();
 
@@ -91,7 +98,7 @@ function BrandLogo() {
     return (
       <div className="brand-lockup">
         <img src="/phoenix-logo.png" alt="" aria-hidden="true" onError={(event) => {
-          event.currentTarget.hidden = true;
+          event.currentTarget.style.display = 'none';
         }} />
         <div><strong>PHOENIX</strong><span>LOCAL SECURITY</span></div>
       </div>
@@ -212,6 +219,19 @@ export default function Dashboard() {
       proposal_available: Boolean(projectFindings.get(attempt.finding_id)?.patched),
     }));
   }).sort((a, b) => b.ts - a.ts), [projects, projectStates]);
+  const latestRepairAttempts = useMemo(() => {
+    const latest = new Map();
+    for (const attempt of attempts) {
+      if (
+        attempt.finding_id
+        && ['repair_generation', 'patch_validation'].includes(attempt.stage)
+        && !latest.has(attempt.finding_id)
+      ) {
+        latest.set(attempt.finding_id, attempt);
+      }
+    }
+    return latest;
+  }, [attempts]);
   const openRepairs = findings.filter((finding) => finding.status === 'awaiting_approval');
   const openFindings = findings.filter((finding) => !CLOSED.has(finding.status));
   const severityTotals = Object.fromEntries(SEVERITIES.map((severity) => [
@@ -460,7 +480,7 @@ export default function Dashboard() {
                 <label className="filter-select"><span>PRIORITY</span><select value={filter} onChange={(event) => setFilter(event.target.value)}><option value="all">All priorities</option>{SEVERITIES.map((severity) => <option key={severity} value={severity}>{severity[0].toUpperCase() + severity.slice(1)}</option>)}</select></label>
               </div>
               {filteredFindings.length === 0 ? <div className="panel"><Empty title={findings.length ? 'No matching issues' : 'No issues yet'}>{findings.length ? 'Try another search or priority.' : 'Scan a project to see detected issues here.'}</Empty></div> : (
-                <div className="finding-list">{filteredFindings.map((finding) => <article className="panel finding-row" key={`${finding.project_id}-${finding.id}`}><div className="finding-severity"><SeverityTag severity={finding.severity} /></div><div className="finding-info"><div className="finding-title"><h3>{finding.message}</h3><span className={`state-pill state-${finding.status}`}>{statusName(finding.status)}</span></div><p><code>{finding.file}:{finding.line}</code><span>·</span>{finding.category}<span>·</span>{finding.project_name}</p><small>Found {dateTime(finding.ts)}</small></div><button className="row-arrow" onClick={() => setActiveSection('Fixes')} aria-label="View suggested fixes">→</button></article>)}</div>
+                <div className="finding-list">{filteredFindings.map((finding) => <article className="panel finding-row" key={`${finding.project_id}-${finding.id}`}><div className="finding-severity"><SeverityTag severity={finding.severity} /></div><div className="finding-info"><div className="finding-title"><h3>{finding.message}</h3><span className={`state-pill state-${finding.status}`}>{statusName(finding.finding_status || finding.status)}</span></div><p><code>{finding.file}:{finding.line}</code><span>·</span>{finding.category}<span>·</span>{finding.project_name}</p><p className="finding-meta">Confidence: {finding.confidence || 'low'} <span>·</span> {finding.evidence ? 'Evidence recorded' : 'No extra evidence recorded'}</p><small>Found {dateTime(finding.ts)}</small><details className="source-details"><summary>See why this issue matters</summary><div className="finding-details">{finding.root_cause && <p><strong>Root cause</strong><br />{finding.root_cause}</p>} {finding.evidence && <p><strong>Evidence</strong><br /><code>{finding.evidence}</code></p>} {finding.impact && <p><strong>Possible impact</strong><br />{finding.impact}</p>} {finding.security_property && <p><strong>What must be protected</strong><br />{finding.security_property}</p>} {finding.recommended_fix && <p><strong>Fix guidance</strong><br />{finding.recommended_fix}</p>}</div></details></div><button className="row-arrow" onClick={() => setActiveSection('Fixes')} aria-label="View suggested fixes">→</button></article>)}</div>
               )}
             </section>
           )}
@@ -472,8 +492,16 @@ export default function Dashboard() {
                 <div className="repair-list">{findings.filter((finding) => finding.diff || finding.patched || finding.status === 'repairing' || finding.repair_status === 'failed').map((finding) => (
                   <article className="panel repair-card" key={`${finding.project_id}-${finding.id}`}>
                     <div className="repair-header"><div><p className="eyebrow">{finding.project_name} <span>/</span> ISSUE {finding.id}</p><h3>{finding.message}</h3><p className="repair-location"><code>{finding.file}:{finding.line}</code></p></div><span className={`state-pill state-${finding.status}`}>{statusName(finding.status)}</span></div>
+                    {finding.repair_explanation && <p className="repair-explanation"><strong>Why this fix helps:</strong> {finding.repair_explanation}</p>}
+                    {finding.remaining_risks && <p className="repair-risks"><strong>What to review:</strong> {finding.remaining_risks}</p>}
                     {finding.diff ? <div className="diff-view" aria-label="Suggested code change">{finding.diff.split('\n').filter((line) => line.length > 0).map((line, index) => <div className={`diff-line ${line.startsWith('+') && !line.startsWith('+++') ? 'diff-add' : line.startsWith('-') && !line.startsWith('---') ? 'diff-remove' : ''}`} key={`${index}-${line}`}>{line}</div>)}</div> : finding.status === 'repairing' ? <div className="proposal-pending">Phoenix is preparing and checking a fix.</div> : null}
-                    {finding.repair_status === 'failed' && <div className="repair-failure"><strong>{finding.error_stage === 'patch_validation' ? 'Phoenix could not safely use that fix.' : 'Phoenix could not make a fix.'}</strong><p>{finding.error_message || 'The original security issue is still open.'}</p>{finding.retryable ? <button className="text-button" disabled={Boolean(busy)} onClick={() => act('Phoenix is trying another fix.', `/projects/${encodeURIComponent(finding.project_id)}/findings/${finding.id}/repair`)}>Try again</button> : <small>This step cannot be retried as-is.</small>}</div>}
+                    {finding.repair_status === 'failed' && (() => {
+                      const attempt = latestRepairAttempts.get(finding.id);
+                      const waitingUntil = attempt?.retry_after_at;
+                      const waiting = waitingUntil && waitingUntil > Date.now() / 1000;
+                      const canRetry = finding.retryable && !waiting;
+                      return <div className="repair-failure"><strong>{finding.error_stage === 'patch_validation' ? 'Phoenix could not safely use that fix.' : 'Phoenix could not make a fix.'}</strong><p>{finding.error_message || 'The original security issue is still open.'}</p>{canRetry ? <button className="text-button" disabled={Boolean(busy)} onClick={() => act('Phoenix is trying another fix.', `/projects/${encodeURIComponent(finding.project_id)}/findings/${finding.id}/repair`)}>Try again</button> : waiting ? <small>Try again after {dateTime(waitingUntil)}.</small> : <small>This step cannot be retried as-is.</small>}</div>;
+                    })()}
                     {finding.diff && <details className="source-details"><summary>See the original and suggested code</summary><div className="source-columns"><div><span>ORIGINAL</span><pre>{finding.original || 'Not available'}</pre></div><div><span>SUGGESTED</span><pre>{finding.patched || 'Not available'}</pre></div></div></details>}
                     {finding.logs && <details className="source-details"><summary>See test results</summary><pre className="verification-log">{finding.logs}</pre></details>}
                     {finding.decision_by && <p className="decision-note">{finding.status === 'rejected' ? 'Fix declined' : 'Fix approved'} by {finding.decision_by} · {dateTime(finding.decision_at)}</p>}
@@ -490,7 +518,10 @@ export default function Dashboard() {
               {attempts.length === 0 ? <div className="panel"><Empty title="No tests or repair attempts yet">Run a project scan to start a repair history. Failed attempts stay here.</Empty></div> : (
                 <div className="verification-list attempt-list">{attempts.map((attempt) => {
                   const canRetry = Boolean(
-                    attempt.result === 'failed' && attempt.retryable && (
+                    attempt.result === 'failed'
+                    && attempt.retryable
+                    && (!attempt.retry_after_at || attempt.retry_after_at <= Date.now() / 1000)
+                    && (
                       attempt.stage === 'detection'
                       || (
                         attempt.finding_id
@@ -514,7 +545,7 @@ export default function Dashboard() {
                         <h3>{attempt.issue}</h3>
                         <p className="attempt-project">{attempt.project_name}</p>
                         <p className="attempt-summary">{attempt.summary}</p>
-                        {attempt.result === 'failed' && <p className="retry-note">{attempt.retryable ? 'You can try this step again.' : 'This step cannot be retried as-is.'}</p>}
+                        {attempt.result === 'failed' && <p className="retry-note">{attempt.retry_after_at && attempt.retry_after_at > Date.now() / 1000 ? `Try again after ${dateTime(attempt.retry_after_at)}.` : attempt.retryable ? 'You can try this step again.' : 'This step cannot be retried as-is.'}</p>}
                         {(attempt.details || canRetry) && <details className="attempt-details"><summary>Technical details</summary>{attempt.details && <pre>{attempt.details}</pre>}{attempt.result === 'failed' && <p>Retry available: {attempt.retryable ? 'Yes' : 'No'}.</p>}</details>}
                         {canRetry && <button className="text-button attempt-retry" disabled={Boolean(busy)} onClick={() => retryAttempt(attempt)}>
                           {attempt.stage === 'detection' ? 'Scan again' : ['repair_generation', 'patch_validation'].includes(attempt.stage) ? 'Try another fix' : 'Run tests again'}

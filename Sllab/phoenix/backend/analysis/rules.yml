@@ -1,6 +1,255 @@
 rules:
-  - id: phoenix-sql-template-injection
-    languages: [javascript]
+  - id: phoenix.sql-injection
+    mode: taint
+    languages: [javascript, typescript]
+    message: Untrusted input reaches a database query.
     severity: ERROR
-    message: SQL built by interpolating variables into a template literal
-    pattern-regex: "(SELECT|INSERT|UPDATE|DELETE)\\b[^`]*\\$\\{"
+    metadata:
+      category: SQL Injection
+      confidence: high
+      root_cause: Untrusted input is used to build a database query.
+      impact: An attacker may change the meaning of a database query.
+      recommended_fix: Use a parameterized query and pass values separately.
+      security_property: User input must remain data, not become part of SQL syntax.
+    pattern-sources:
+      - pattern: $REQ.body.$FIELD
+      - pattern: $REQ.query.$FIELD
+      - pattern: $REQ.params.$FIELD
+    pattern-sinks:
+      - pattern: $DB.prepare($QUERY)
+      - pattern: $DB.query($QUERY)
+      - pattern: $DB.exec($QUERY)
+      - pattern: $DB.execute($QUERY)
+
+  - id: phoenix.xss-html-sink
+    mode: taint
+    languages: [javascript, typescript]
+    message: Untrusted input is written into HTML.
+    severity: ERROR
+    metadata:
+      category: Cross-Site Scripting (XSS)
+      confidence: high
+      root_cause: Untrusted input reaches an HTML-rendering operation without safe encoding.
+      impact: A visitor may be tricked into running attacker-controlled script.
+      recommended_fix: Use the framework's safe text rendering or context-aware output encoding.
+      security_property: User-controlled text must not be interpreted as executable HTML.
+    pattern-sources:
+      - pattern: $REQ.body.$FIELD
+      - pattern: $REQ.query.$FIELD
+      - pattern: $REQ.params.$FIELD
+    pattern-sinks:
+      - pattern: $ELEMENT.innerHTML = $VALUE
+      - pattern: $ELEMENT.outerHTML = $VALUE
+      - pattern: $DOCUMENT.write($VALUE)
+      - pattern: $ELEMENT.insertAdjacentHTML($POSITION, $VALUE)
+      - pattern: $ELEMENT.dangerouslySetInnerHTML = $VALUE
+
+  - id: phoenix.command-injection
+    mode: taint
+    languages: [javascript, typescript]
+    message: Untrusted input reaches a shell command.
+    severity: ERROR
+    metadata:
+      category: Command Injection
+      confidence: high
+      root_cause: Untrusted input is passed to a shell command.
+      impact: An attacker may run commands with the application's permissions.
+      recommended_fix: Avoid a shell and pass validated arguments as separate values.
+      security_property: User input must not be interpreted as shell syntax.
+    pattern-sources:
+      - pattern: $REQ.body.$FIELD
+      - pattern: $REQ.query.$FIELD
+      - pattern: $REQ.params.$FIELD
+    pattern-sinks:
+      - pattern: exec($COMMAND)
+      - pattern: execSync($COMMAND)
+      - pattern: $CHILD_PROCESS.exec($COMMAND)
+      - pattern: $CHILD_PROCESS.execSync($COMMAND)
+      - pattern: "$CHILD_PROCESS.spawn($PROGRAM, $ARGS, { ..., shell: true, ... })"
+
+  - id: phoenix.path-traversal
+    mode: taint
+    languages: [javascript, typescript]
+    message: Untrusted input reaches a file path operation.
+    severity: WARNING
+    metadata:
+      category: Path Traversal
+      confidence: medium
+      root_cause: A file path is built from untrusted input without a proven boundary check.
+      impact: An attacker may read or overwrite files outside the intended folder.
+      recommended_fix: Resolve the path and verify it stays within the allowed folder.
+      security_property: User input must not select files outside the allowed folder.
+    pattern-sources:
+      - pattern: $REQ.body.$FIELD
+      - pattern: $REQ.query.$FIELD
+      - pattern: $REQ.params.$FIELD
+    pattern-sinks:
+      - pattern: $FS.readFile($PATH, ...)
+      - pattern: $FS.readFileSync($PATH, ...)
+      - pattern: $FS.writeFile($PATH, ...)
+      - pattern: $FS.writeFileSync($PATH, ...)
+      - pattern: $FS.createReadStream($PATH, ...)
+      - pattern: $RES.sendFile($PATH, ...)
+      - pattern: $RES.download($PATH, ...)
+
+  - id: phoenix.ssrf
+    mode: taint
+    languages: [javascript, typescript]
+    message: Untrusted input controls the destination of an outbound request.
+    severity: WARNING
+    metadata:
+      category: Server-Side Request Forgery (SSRF)
+      confidence: medium
+      root_cause: An outbound request destination is controlled by untrusted input.
+      impact: An attacker may make the server contact internal or restricted services.
+      recommended_fix: Allow only approved destinations and validate the final resolved address.
+      security_property: User input must not direct requests to internal or restricted services.
+    pattern-sources:
+      - pattern: $REQ.body.$FIELD
+      - pattern: $REQ.query.$FIELD
+      - pattern: $REQ.params.$FIELD
+    pattern-sinks:
+      - pattern: fetch($URL, ...)
+      - pattern: $CLIENT.get($URL, ...)
+      - pattern: $CLIENT.post($URL, ...)
+      - pattern: $HTTP.request($URL, ...)
+
+  - id: phoenix.hardcoded-secret
+    languages: [javascript, typescript]
+    message: A credential-like value appears to be hard-coded.
+    severity: WARNING
+    metadata:
+      category: Hardcoded Secrets
+      confidence: medium
+      root_cause: A credential-like value is stored directly in source code.
+      impact: Anyone who can read the source may be able to use the credential.
+      recommended_fix: Load the value from a protected environment or secret store and rotate exposed credentials.
+      security_property: Credentials must not be stored in source code.
+    patterns:
+      - pattern-regex: (?i)\b(api[_-]?key|secret|password|token|private[_-]?key)\b\s*[:=]\s*["'][^"'\s]{8,}["']
+      - pattern-not-regex: (?i)\b(process\.env|import\.meta\.env)\b
+      - pattern-not-regex: (?i)(?:requires?\s+login|example|placeholder|dummy|test[_-]?value)
+
+  - id: phoenix.weak-hash
+    languages: [javascript, typescript]
+    message: A weak hash algorithm is used.
+    severity: WARNING
+    metadata:
+      category: Weak Cryptography
+      confidence: high
+      root_cause: A legacy hash algorithm is used where collision resistance is needed.
+      impact: Attackers may be able to create values with the same hash.
+      recommended_fix: Use a modern algorithm suited to the purpose; use a password-hashing algorithm for passwords.
+      security_property: Cryptographic operations must use algorithms appropriate to their security purpose.
+    pattern-either:
+      - pattern: crypto.createHash("md5")
+      - pattern: crypto.createHash("sha1")
+      - pattern: crypto.createHash('md5')
+      - pattern: crypto.createHash('sha1')
+
+  - id: phoenix.insecure-deserialization
+    languages: [javascript, typescript]
+    message: An unsafe deserialization function is used.
+    severity: ERROR
+    metadata:
+      category: Insecure Deserialization
+      confidence: medium
+      root_cause: A general-purpose object deserializer may interpret attacker-controlled data.
+      impact: Crafted input may execute code or create unsafe object state.
+      recommended_fix: Use a data-only format and validate its shape before use.
+      security_property: Untrusted serialized data must not create executable or privileged objects.
+    pattern-either:
+      - pattern: $SERIALIZER.unserialize($DATA)
+      - pattern: unserialize($DATA)
+
+  - id: phoenix.hardcoded-password-check
+    languages: [javascript, typescript]
+    message: A password is compared with a hard-coded value.
+    severity: ERROR
+    metadata:
+      category: Broken Authentication
+      confidence: high
+      root_cause: Authentication accepts a password value stored directly in source code.
+      impact: A source reader may be able to sign in using the embedded value.
+      recommended_fix: Verify a securely stored password hash using the application's authentication flow.
+      security_property: Authentication must not rely on a source-code password.
+    pattern-either:
+      - pattern: $REQ.body.password === "$VALUE"
+      - pattern: $REQ.body.password === '$VALUE'
+      - pattern: $REQ.query.password === "$VALUE"
+      - pattern: $REQ.query.password === '$VALUE'
+
+  - id: phoenix.possible-idor
+    mode: taint
+    languages: [javascript, typescript]
+    message: A request-supplied identifier selects a database record; check ownership.
+    severity: WARNING
+    metadata:
+      category: Broken Access Control / IDOR
+      confidence: low
+      root_cause: A record lookup uses an identifier from the request; this rule cannot confirm an ownership check.
+      impact: If ownership is not checked elsewhere, a user may access another user's record.
+      recommended_fix: Include the authenticated user's identity in the lookup and deny access when ownership does not match.
+      security_property: Every record access must be authorized for the current user.
+    pattern-sources:
+      - pattern: $REQ.params.$FIELD
+      - pattern: $REQ.body.$FIELD
+      - pattern: $REQ.query.$FIELD
+    pattern-sinks:
+      - pattern: $DB.get($ID)
+      - pattern: $DB.findOne($ID)
+      - pattern: $DB.findById($ID)
+
+  - id: phoenix.wildcard-cors
+    languages: [javascript, typescript]
+    message: Cross-origin requests are allowed from every website.
+    severity: WARNING
+    metadata:
+      category: Security Misconfiguration
+      confidence: medium
+      root_cause: Cross-origin access is configured to allow every origin.
+      impact: Untrusted websites may be able to make browser requests to this service.
+      recommended_fix: Allow only the specific trusted application origins.
+      security_property: Cross-origin access must be limited to trusted sites.
+    pattern-either:
+      - pattern: 'cors({ ..., origin: "*", ... })'
+      - pattern: "cors({ ..., origin: '*', ... })"
+
+  - id: phoenix.sensitive-response-field
+    languages: [javascript, typescript]
+    message: A response may include a sensitive field.
+    severity: WARNING
+    metadata:
+      category: Sensitive Information Exposure
+      confidence: low
+      root_cause: A response object includes a field that may contain a credential or secret.
+      impact: A caller may receive information that should remain private.
+      recommended_fix: Return only fields required by the caller and omit credentials and secret values.
+      security_property: Responses must not expose credentials or private security data.
+    pattern-regex: '(?i)(res(?:ponse)?\.(?:json|send)\s*\([^)]*|return\s+\{[^}]*)(password_hash|passwordHash|access_token|accessToken|private_key|privateKey|secret)\s*:'
+
+  - id: phoenix.unprotected-session-cookie
+    languages: [javascript, typescript]
+    message: A session cookie may be missing protective browser settings.
+    severity: WARNING
+    metadata:
+      category: Insecure Session Management
+      confidence: low
+      root_cause: The matched cookie configuration does not show all expected browser protections.
+      impact: A session may be easier to steal or misuse in some browser and network conditions.
+      recommended_fix: Set Secure, HttpOnly, and an appropriate SameSite value for production cookies.
+      security_property: Session cookies must use the browser protections required by the deployment.
+    pattern-regex: (?i)(setHeader\s*\(\s*["']set-cookie["']|sameSite\s*:\s*["']none["'])(?![^;\n]*\bsecure\b)
+
+  - id: phoenix.unrestricted-upload
+    languages: [javascript, typescript]
+    message: A file upload handler may accept files without visible limits.
+    severity: WARNING
+    metadata:
+      category: Insecure File Upload
+      confidence: low
+      root_cause: The matched upload middleware call does not show file size or type restrictions.
+      impact: If no other checks exist, an attacker may upload oversized or unsafe files.
+      recommended_fix: Limit file size and count, allow only required file types, and store uploads outside executable paths.
+      security_property: Uploaded files must be size-limited, type-checked, and stored safely.
+    pattern: multer()

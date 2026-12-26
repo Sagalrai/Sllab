@@ -10,9 +10,9 @@ Requirements: Python 3.11+, Node.js 20 (the sample target has a native SQLite de
 
 1. Configure the local secrets:
 
-       cp .env.example .env
+       if [ ! -f .env ]; then cp .env.example .env; fi
 
-   Set `GEMINI_API_KEY`, `PHOENIX_JWT_SECRET`, and `PHOENIX_ADMIN_KEY` in `.env`. Generate the two secrets with `openssl rand -hex 32`. Phoenix reads secrets on the backend only; it never sends them to the dashboard.
+   This only creates `.env` when it does not exist; it will not overwrite an existing key or other local settings. Phoenix uses Gemini exclusively for repair suggestions (`GEMINI_API_KEY` and optional `GEMINI_MODEL`). OpenAI is not a repair provider. If updating an older `.env`, keep its existing values and add or edit only the Phoenix settings you need. An OpenAI API key cannot be renamed into a Gemini key; use a Gemini API key for `GEMINI_API_KEY`. Generate missing `PHOENIX_JWT_SECRET` and `PHOENIX_ADMIN_KEY` values with `openssl rand -hex 32`. Phoenix reads secrets on the backend only; it never sends them to the dashboard.
 2. Install backend and dashboard dependencies:
 
        python3 -m venv backend/.venv

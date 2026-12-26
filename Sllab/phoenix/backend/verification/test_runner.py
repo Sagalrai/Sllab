@@ -45,13 +45,25 @@ class VerificationReport:
         )
 
 
-def verify_stages(patched: str, file: str = "lib/auth.mjs", target: Path = TARGET):
+def verify_stages(
+    patched: str,
+    file: str = "lib/auth.mjs",
+    target: Path = TARGET,
+    rule_id: str | None = None,
+    category: str | None = None,
+):
     target = target.resolve()
     relative_file = Path(file)
     if relative_file.is_absolute() or ".." in relative_file.parts:
         raise ValueError("Verification file must be inside the local target")
-    source_file = (target / relative_file).resolve()
-    if not source_file.is_relative_to(target) or not source_file.is_file():
+    candidate = target / relative_file
+    source_file = candidate.resolve()
+    if (
+        not source_file.is_relative_to(target)
+        or not source_file.is_file()
+        or source_file.suffix not in {".js", ".mjs", ".cjs"}
+        or candidate != source_file
+    ):
         raise ValueError("Verification file must be an existing file in the local target")
 
     docker_result = StageResult("failed", "Safe tests could not start.")
@@ -83,9 +95,11 @@ def verify_stages(patched: str, file: str = "lib/auth.mjs", target: Path = TARGE
                     "--security-opt", "no-new-privileges", "--memory", "256m", "--cpus", "1",
                     "--pids-limit", "64", "--user", "1000:1000",
                     "--env", "HOME=/tmp", "--env", "npm_config_cache=/tmp/npm-cache",
+                    "--env", f"PHOENIX_VERIFY_FILE=/work/{relative_file.as_posix()}",
                     "--mount", f"type=bind,src={test_target},dst=/work,readonly",
                     "--workdir", "/work", "phoenix-sandbox", "sh", "-c",
-                    "npm test && node security.test.mjs",
+                    "npm test && node --check \"$PHOENIX_VERIFY_FILE\""
+                    + (" && node security.test.mjs" if category == "SQL Injection" else ""),
                 ]
                 (test_target / "security.test.mjs").write_text(TESTS)
                 try:
@@ -125,10 +139,15 @@ def verify_stages(patched: str, file: str = "lib/auth.mjs", target: Path = TARGE
 
             try:
                 remaining = scan(test_target)
-                if remaining:
+                matching = [
+                    finding for finding in remaining
+                    if finding["file"] == relative_file.as_posix()
+                    and (not rule_id or finding["rule_id"] == rule_id)
+                ]
+                if matching:
                     details = "The security issue is still present:\n" + "\n".join(
                         f"{finding['file']}:{finding['line']} — {finding['message']}"
-                        for finding in remaining
+                        for finding in matching
                     )
                     semgrep_result = StageResult("failed", details)
                 else:

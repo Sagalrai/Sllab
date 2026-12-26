@@ -30,8 +30,8 @@ from verification.test_runner import StageResult, VerificationReport
 TEST_WEBSITE = PROJECT.parent / "Phoenix-Test-Website"
 ORIGINAL_SOURCE = """// !!! DELIBERATELY VULNERABLE: SQL injection. Local demo only. !!!
 export function login(db, username, passwordHash) {
- const sql = `SELECT id, username FROM users WHERE username = '${username}' AND password_hash = '${passwordHash}'`;
- return db.prepare(sql).get() || null;
+  const sql = `SELECT id, username FROM users WHERE username = '${username}' AND password_hash = '${passwordHash}'`;
+  return db.prepare(sql).get() || null;
 }
 """
 PATCHED_SOURCE = ORIGINAL_SOURCE.replace(
@@ -42,6 +42,19 @@ PATCHED_SOURCE = ORIGINAL_SOURCE.replace(
 )
 if PATCHED_SOURCE == ORIGINAL_SOURCE:
     raise RuntimeError("Approval tests could not prepare the known safe demo replacement")
+
+ASSESSMENT = {
+    "assessment": "CONFIRMED",
+    "confidence": "high",
+    "where": "lib/auth.mjs:3",
+    "root_cause": "Request values are interpolated into SQL.",
+    "evidence": "The username and password enter the SQL string.",
+    "impact": "A crafted login request could change the query.",
+    "security_property": "Request values must remain data.",
+    "smallest_fix": "Use placeholders and bind both values.",
+    "behavior_to_preserve": "Return the matching user or null.",
+    "explanation": "The query uses request values as SQL syntax.",
+}
 
 
 class ApprovalWorkflowTests(unittest.TestCase):
@@ -87,8 +100,11 @@ class ApprovalWorkflowTests(unittest.TestCase):
             source.splitlines(True), proposed.splitlines(True), "a/lib/auth.mjs", "b/lib/auth.mjs"
         ))
         finding_id = models.query(
-            """INSERT INTO findings(project,ts,file,line,message,status,diff,patched,base_sha,logs,
-               original,application_status) VALUES(?,?,?,?,?,'awaiting_approval',?,?,?,?,?,'awaiting_approval')""",
+            """INSERT INTO findings(
+                   project,ts,file,line,message,status,diff,patched,base_sha,logs,original,
+                   application_status,category,rule_id,finding_status
+               ) VALUES(?,?,?,?,?,'awaiting_approval',?,?,?,?,?,'awaiting_approval',
+                        'SQL Injection','phoenix.sql-injection','repair_proposed')""",
             (
                 "demo", 1.0, file, 3, "SQL injection in login",
                 diff, proposed, sha(source),
@@ -97,6 +113,39 @@ class ApprovalWorkflowTests(unittest.TestCase):
             ),
         )
         return finding_id
+
+    @staticmethod
+    def finding_fixture(**overrides):
+        finding = {
+            "file": "lib/auth.mjs",
+            "line": 3,
+            "line_end": 3,
+            "message": "Untrusted input reaches a database query.",
+            "severity": "high",
+            "category": "SQL Injection",
+            "confidence": "high",
+            "finding_status": "potential",
+            "rule_id": "phoenix.sql-injection",
+            "fingerprint": sha("SQL injection fixture"),
+            "evidence": "db.prepare(sql)",
+            "root_cause": "Request data is interpolated.",
+            "impact": "The database query can be changed.",
+            "recommended_fix": "Use a parameterized query.",
+            "security_property": "Request values remain data.",
+        }
+        return {**finding, **overrides}
+
+    def proposal_fixture(self, **overrides):
+        proposal = {
+            "diff": "safe diff",
+            "patched": PATCHED_SOURCE,
+            "original": ORIGINAL_SOURCE,
+            "base_sha": sha(ORIGINAL_SOURCE),
+            "assessment": ASSESSMENT,
+            "explanation": "Both values are bound separately.",
+            "remaining_risks": "Other login routes still need review.",
+        }
+        return {**proposal, **overrides}
 
     def get_finding(self, finding_id):
         return models.query(
@@ -116,6 +165,7 @@ class ApprovalWorkflowTests(unittest.TestCase):
         finding = self.get_finding(finding_id)
         self.assertEqual(finding["status"], "verified")
         self.assertEqual(finding["application_status"], "verified")
+        self.assertEqual(finding["finding_status"], "verified_fixed")
         self.assertEqual(finding["decision_by"], "test-developer")
         self.assertIsNotNone(finding["decision_at"])
         self.assertIsNotNone(finding["applied_at"])
@@ -123,20 +173,23 @@ class ApprovalWorkflowTests(unittest.TestCase):
         self.assertEqual(backup.read_bytes(), self.original_bytes)
         self.assertEqual(backup.parent.parent.stat().st_mode & 0o777, 0o700)
         self.assertIn("# tests 2", finding["logs"])
-        self.assertIn("6 checks passed", finding["logs"])
-        self.assertIn("Semgrep rescan: PASS (0 findings)", finding["logs"])
-        self.assertIn("Original target Semgrep rescan: PASS", finding["logs"])
+        self.assertEqual(finding["finding_status"], "verified_fixed")
+        self.assertIn("Semgrep rescan: PASS", finding["logs"])
+        self.assertIn("Updated project rescan: PASS", finding["logs"])
         self.assertFalse(any(f["file"] == "lib/auth.mjs" for f in main.scan(self.target)))
         audit = models.query(
             "SELECT message FROM timeline WHERE project='demo' ORDER BY id", ()
         )
-        self.assertTrue(any("approved by test-developer" in item["message"] for item in audit))
+        self.assertTrue(any("You approved this fix" in item["message"] for item in audit))
         dashboard_state = self.client.get("/projects/demo/state", headers=self.headers).json()
         displayed = next(item for item in dashboard_state["findings"] if item["id"] == finding_id)
         self.assertEqual(displayed["status"], "verified")
         self.assertTrue(displayed["diff"])
-        self.assertIn("Original target Semgrep rescan: PASS", displayed["logs"])
-        self.assertTrue(any(f"finding {finding_id}" in item["message"] for item in dashboard_state["timeline"]))
+        self.assertIn("Updated project rescan: PASS", displayed["logs"])
+        self.assertTrue(any(
+            "fix is applied and all checks passed" in item["message"].lower()
+            for item in dashboard_state["timeline"]
+        ))
 
         duplicate = self.client.post(
             f"/projects/demo/findings/{finding_id}/approve", headers=self.headers
@@ -308,30 +361,34 @@ class ApprovalWorkflowTests(unittest.TestCase):
             "patched": PATCHED_SOURCE,
             "original": ORIGINAL_SOURCE,
             "base_sha": sha(ORIGINAL_SOURCE),
+            "assessment": ASSESSMENT,
+            "explanation": "Values are bound separately.",
+            "remaining_risks": "Other query paths still need review.",
         }
 
-        with patch.object(pipeline, "generate", return_value=proposal):
+        with patch.object(pipeline, "assess", return_value=ASSESSMENT), patch.object(
+            pipeline, "generate", return_value=proposal
+        ):
             pipeline.investigate("demo", self.target)
 
         findings = models.query("SELECT * FROM findings WHERE project='demo'", ())
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0]["status"], "awaiting_approval")
         self.assertEqual(findings[0]["application_status"], "awaiting_approval")
-        self.assertIn("6 checks passed", findings[0]["logs"])
+        self.assertIn("Tests passed in Docker", findings[0]["logs"])
         self.assertIn("Semgrep rescan: PASS", findings[0]["logs"])
+        self.assertEqual(findings[0]["finding_status"], "repair_proposed")
+        self.assertEqual(models.query(
+            "SELECT COUNT(*) AS count FROM repair_proposals WHERE finding_id=?",
+            (findings[0]["id"],),
+        )[0]["count"], 1)
         self.assertEqual(self.original_path.read_bytes(), self.original_bytes)
 
     def test_gemini_failure_keeps_the_issue_and_is_not_a_test_failure(self):
-        finding = {
-            "file": "lib/auth.mjs",
-            "line": 3,
-            "message": "SQL interpolation",
-            "severity": "high",
-            "category": "Injection",
-        }
+        finding = self.finding_fixture()
         with patch.object(pipeline, "scan", return_value=[finding]), patch.object(
             pipeline,
-            "generate",
+            "assess",
             side_effect=GeminiRequestError(
                 "Phoenix could not connect to Gemini. Check the internet connection and try again.",
                 kind="network",
@@ -347,6 +404,7 @@ class ApprovalWorkflowTests(unittest.TestCase):
         self.assertEqual(stored["repair_status"], "failed")
         self.assertEqual(stored["error_stage"], "repair_generation")
         self.assertEqual(stored["docker_status"], "not_started")
+        self.assertEqual(stored["finding_status"], "potential")
         self.assertTrue(stored["retryable"])
         verify.assert_not_called()
         attempts = models.query(
@@ -360,22 +418,11 @@ class ApprovalWorkflowTests(unittest.TestCase):
         self.assertFalse(any(item["stage"] == "docker_verification" for item in attempts))
 
     def test_retry_uses_the_same_finding_and_keeps_both_attempts(self):
-        finding = {
-            "file": "lib/auth.mjs",
-            "line": 3,
-            "message": "SQL interpolation",
-            "severity": "high",
-            "category": "Injection",
-        }
-        proposal = {
-            "diff": "safe diff",
-            "patched": PATCHED_SOURCE,
-            "original": ORIGINAL_SOURCE,
-            "base_sha": sha(ORIGINAL_SOURCE),
-        }
+        finding = self.finding_fixture()
+        proposal = self.proposal_fixture()
         with patch.object(pipeline, "scan", return_value=[finding]), patch.object(
             pipeline,
-            "generate",
+            "assess",
             side_effect=GeminiRequestError(
                 "Gemini is temporarily unavailable.",
                 kind="service_unavailable",
@@ -394,7 +441,9 @@ class ApprovalWorkflowTests(unittest.TestCase):
         self.assertEqual(response.status_code, 202, response.text)
         retry.assert_called_once_with("demo", self.target, original)
 
-        with patch.object(pipeline, "generate", return_value=proposal), patch.object(
+        with patch.object(pipeline, "assess", return_value=ASSESSMENT), patch.object(
+            pipeline, "generate", return_value=proposal
+        ), patch.object(
             pipeline,
             "verify_stages",
             return_value=VerificationReport(
@@ -425,14 +474,42 @@ class ApprovalWorkflowTests(unittest.TestCase):
         ))
         self.assertTrue(any(row["stage"] == "docker_verification" for row in attempts))
 
+    def test_manual_retry_waits_for_gemini_rate_limit_instruction(self):
+        finding = self.finding_fixture()
+        with patch.object(pipeline, "scan", return_value=[finding]), patch.object(
+            pipeline,
+            "assess",
+            side_effect=GeminiRequestError(
+                "Gemini is rate limited. Wait at least 120 seconds before trying again.",
+                kind="rate_limit",
+                retryable=True,
+                attempts=3,
+                retry_after=120,
+            ),
+        ):
+            pipeline.investigate("demo", self.target)
+
+        finding_id = models.query(
+            "SELECT id FROM findings WHERE project='demo'", ()
+        )[0]["id"]
+        response = self.client.post(
+            f"/projects/demo/findings/{finding_id}/repair",
+            headers=self.headers,
+        )
+
+        self.assertEqual(response.status_code, 429, response.text)
+        self.assertIn("wait", response.json()["detail"].lower())
+        self.assertEqual(response.headers["retry-after"], "120")
+        self.assertFalse(any(
+            attempt["result"] == "queued"
+            for attempt in models.query(
+                "SELECT result FROM workflow_attempts WHERE finding_id=?",
+                (finding_id,),
+            )
+        ))
+
     def test_patch_validation_failure_is_separate_from_safe_tests(self):
-        finding = {
-            "file": "lib/auth.mjs",
-            "line": 3,
-            "message": "SQL interpolation",
-            "severity": "high",
-            "category": "Injection",
-        }
+        finding = self.finding_fixture()
         with patch.object(pipeline, "scan", return_value=[finding]), patch.object(
             pipeline,
             "generate",
@@ -440,7 +517,9 @@ class ApprovalWorkflowTests(unittest.TestCase):
                 "Patch changed the function signature.",
                 repair_generated=True,
             ),
-        ), patch.object(pipeline, "verify_stages") as verify:
+        ), patch.object(pipeline, "assess", return_value=ASSESSMENT), patch.object(
+            pipeline, "verify_stages"
+        ) as verify:
             pipeline.investigate("demo", self.target)
 
         stored = models.query("SELECT * FROM findings WHERE project='demo'", ())[0]
@@ -453,33 +532,22 @@ class ApprovalWorkflowTests(unittest.TestCase):
             "SELECT stage,result FROM workflow_attempts WHERE finding_id=?",
             (stored["id"],),
         )
-        self.assertTrue(any(row["stage"] == "repair_generation" and row["result"] == "passed"
-                            for row in attempts))
         self.assertTrue(any(row["stage"] == "patch_validation" and row["result"] == "failed"
                             for row in attempts))
         self.assertFalse(any(row["stage"] == "docker_verification" for row in attempts))
 
     def test_docker_and_semgrep_failures_keep_separate_statuses(self):
-        finding = {
-            "file": "lib/auth.mjs",
-            "line": 3,
-            "message": "SQL interpolation",
-            "severity": "high",
-            "category": "Injection",
-        }
-        proposal = {
-            "diff": "safe diff",
-            "patched": PATCHED_SOURCE,
-            "original": ORIGINAL_SOURCE,
-            "base_sha": sha(ORIGINAL_SOURCE),
-        }
+        finding = self.finding_fixture()
+        proposal = self.proposal_fixture()
         report = VerificationReport(
             StageResult("failed", "The tests found a regression."),
             StageResult("passed", "No matching security issues remain."),
         )
         with patch.object(pipeline, "scan", return_value=[finding]), patch.object(
+            pipeline, "assess", return_value=ASSESSMENT
+        ), patch.object(
             pipeline, "generate", return_value=proposal
-        ), patch.object(pipeline, "verify_stages", return_value=report):
+        ), patch.object(pipeline, "verify_stages", return_value=report) as verify:
             pipeline.investigate("demo", self.target)
 
         stored = models.query("SELECT * FROM findings WHERE project='demo'", ())[0]
@@ -488,6 +556,8 @@ class ApprovalWorkflowTests(unittest.TestCase):
         self.assertEqual(stored["docker_status"], "failed")
         self.assertEqual(stored["semgrep_status"], "passed")
         self.assertEqual(stored["error_stage"], "docker_verification")
+        self.assertEqual(stored["finding_status"], "verification_failed")
+        self.assertEqual(verify.call_count, 2)
         attempts = models.query(
             "SELECT stage,result FROM workflow_attempts WHERE finding_id=?",
             (stored["id"],),
@@ -543,21 +613,16 @@ class ApprovalWorkflowTests(unittest.TestCase):
 
     def test_scanning_without_gemini_consent_keeps_the_finding_local(self):
         models.query("UPDATE projects SET gemini_enabled=0 WHERE id='demo'")
-        finding = {
-            "file": "lib/auth.mjs",
-            "line": 3,
-            "message": "SQL interpolation",
-            "severity": "high",
-            "category": "Injection",
-        }
+        finding = self.finding_fixture()
         with patch.object(pipeline, "scan", return_value=[finding]), patch.object(
-            pipeline, "generate"
-        ) as generate:
+            pipeline, "assess"
+        ) as assess, patch.object(pipeline, "generate") as generate:
             pipeline.investigate("demo", self.target)
 
         stored = models.query("SELECT * FROM findings WHERE project='demo'", ())[0]
         self.assertEqual(stored["status"], "detected")
         self.assertEqual(stored["application_status"], "not_requested")
+        assess.assert_not_called()
         generate.assert_not_called()
 
 

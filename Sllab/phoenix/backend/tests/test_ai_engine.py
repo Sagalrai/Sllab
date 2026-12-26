@@ -13,6 +13,26 @@ REPLACEMENT = (
     "  return db.prepare('SELECT id FROM users WHERE username = ? AND password_hash = ?')"
     ".get(username, passwordHash) || null;\n}"
 )
+FINDING = {
+    "category": "SQL Injection",
+    "severity": "high",
+    "confidence": "high",
+    "rule_id": "phoenix.sql-injection",
+    "file": "lib/auth.mjs",
+    "line": 2,
+    "message": "Untrusted input reaches a database query.",
+    "evidence": "db.prepare(query)",
+    "root_cause": "Request input is interpolated into SQL.",
+    "impact": "An attacker may change the query.",
+    "recommended_fix": "Use a parameterized query.",
+    "security_property": "Input remains data.",
+}
+ASSESSMENT = {
+    "assessment": "CONFIRMED",
+    "confidence": "high",
+    "root_cause": "Request input is interpolated into SQL.",
+    "evidence": "The request value reaches the query.",
+}
 
 
 def success_response(replacement=REPLACEMENT):
@@ -21,7 +41,11 @@ def success_response(replacement=REPLACEMENT):
         "candidates": [{
             "content": {
                 "parts": [{
-                    "text": json.dumps({"replacement": replacement})
+                    "text": json.dumps({
+                        "replacement": replacement,
+                        "explanation": "Values are now bound separately.",
+                        "remaining_risks": "Other query paths need review.",
+                    })
                 }]
             }
         }]
@@ -51,9 +75,9 @@ class GeminiRepairTests(unittest.TestCase):
     def test_sends_key_in_header_and_returns_replacement_from_json(self, urlopen):
         urlopen.return_value = success_response()
 
-        result = repair("vulnerable snippet", "SQL injection")
+        result = repair("vulnerable snippet", FINDING, ASSESSMENT)
 
-        self.assertEqual(result, REPLACEMENT)
+        self.assertEqual(result["replacement"], REPLACEMENT)
         request = urlopen.call_args.args[0]
         self.assertEqual(request.get_header("X-goog-api-key"), "test-key-not-for-logging")
         self.assertNotIn("test-key-not-for-logging", request.full_url)
@@ -67,7 +91,10 @@ class GeminiRepairTests(unittest.TestCase):
         urlopen.side_effect = [TimeoutError("timeout"), success_response()]
         on_retry = MagicMock()
 
-        self.assertEqual(repair("snippet", "finding", on_retry), REPLACEMENT)
+        self.assertEqual(
+            repair("snippet", FINDING, ASSESSMENT, on_retry=on_retry)["replacement"],
+            REPLACEMENT,
+        )
 
         self.assertEqual(urlopen.call_count, 2)
         sleep.assert_called_once_with(1)
@@ -79,7 +106,7 @@ class GeminiRepairTests(unittest.TestCase):
         urlopen.side_effect = URLError("failed with test-key-not-for-logging")
 
         with self.assertRaises(GeminiRequestError) as error:
-            repair("snippet", "finding")
+            repair("snippet", FINDING, ASSESSMENT)
 
         self.assertEqual(error.exception.kind, "network")
         self.assertTrue(error.exception.retryable)
@@ -98,7 +125,7 @@ class GeminiRepairTests(unittest.TestCase):
             success_response(),
         ]
 
-        self.assertEqual(repair("snippet", "finding"), REPLACEMENT)
+        self.assertEqual(repair("snippet", FINDING, ASSESSMENT)["replacement"], REPLACEMENT)
 
         self.assertEqual(urlopen.call_count, 3)
         self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
@@ -111,7 +138,7 @@ class GeminiRepairTests(unittest.TestCase):
             success_response(),
         ]
 
-        self.assertEqual(repair("snippet", "finding"), REPLACEMENT)
+        self.assertEqual(repair("snippet", FINDING, ASSESSMENT)["replacement"], REPLACEMENT)
 
         sleep.assert_called_once_with(4.0)
         self.assertEqual(urlopen.call_count, 2)
@@ -136,7 +163,7 @@ class GeminiRepairTests(unittest.TestCase):
         )
         urlopen.side_effect = [error, success_response()]
 
-        self.assertEqual(repair("snippet", "finding"), REPLACEMENT)
+        self.assertEqual(repair("snippet", FINDING, ASSESSMENT)["replacement"], REPLACEMENT)
 
         sleep.assert_called_once_with(3.0)
 
@@ -146,7 +173,7 @@ class GeminiRepairTests(unittest.TestCase):
         urlopen.side_effect = http_error(403, message="permission denied")
 
         with self.assertRaisesRegex(GeminiRequestError, "could not verify its API key") as error:
-            repair("snippet", "finding")
+            repair("snippet", FINDING, ASSESSMENT)
 
         self.assertEqual(error.exception.kind, "authentication")
         self.assertFalse(error.exception.retryable)
@@ -164,7 +191,7 @@ class GeminiRepairTests(unittest.TestCase):
         )
 
         with self.assertRaises(GeminiRequestError) as error:
-            repair("snippet", "finding")
+            repair("snippet", FINDING, ASSESSMENT)
 
         self.assertEqual(error.exception.kind, "authentication")
         self.assertFalse(error.exception.retryable)
@@ -177,7 +204,24 @@ class GeminiRepairTests(unittest.TestCase):
         urlopen.side_effect = http_error(404)
 
         with self.assertRaisesRegex(GeminiRequestError, "model is not available") as error:
-            repair("snippet", "finding")
+            repair("snippet", FINDING, ASSESSMENT)
+
+        self.assertEqual(error.exception.kind, "model_unavailable")
+        self.assertFalse(error.exception.retryable)
+        urlopen.assert_called_once()
+        sleep.assert_not_called()
+
+    @patch("repair.ai_engine.time.sleep")
+    @patch("repair.ai_engine.urllib.request.urlopen")
+    def test_bad_model_name_in_request_error_is_classified_as_unavailable(self, urlopen, sleep):
+        urlopen.side_effect = http_error(
+            400,
+            status="INVALID_ARGUMENT",
+            message="Model gemini-invalid is not supported for generateContent.",
+        )
+
+        with self.assertRaises(GeminiRequestError) as error:
+            repair("snippet", FINDING, ASSESSMENT)
 
         self.assertEqual(error.exception.kind, "model_unavailable")
         self.assertFalse(error.exception.retryable)
@@ -190,7 +234,7 @@ class GeminiRepairTests(unittest.TestCase):
         urlopen.side_effect = http_error(400, message="invalid request")
 
         with self.assertRaisesRegex(GeminiRequestError, "rejected the repair request"):
-            repair("snippet", "finding")
+            repair("snippet", FINDING, ASSESSMENT)
 
         urlopen.assert_called_once()
         sleep.assert_not_called()
@@ -201,7 +245,7 @@ class GeminiRepairTests(unittest.TestCase):
         urlopen.side_effect = http_error(429, headers={"Retry-After": "120"})
 
         with self.assertRaises(GeminiRequestError) as error:
-            repair("snippet", "finding")
+            repair("snippet", FINDING, ASSESSMENT)
 
         self.assertEqual(error.exception.kind, "rate_limit")
         self.assertTrue(error.exception.retryable)
@@ -214,7 +258,7 @@ class GeminiRepairTests(unittest.TestCase):
             "repair.ai_engine.urllib.request.urlopen"
         ) as urlopen:
             with self.assertRaisesRegex(GeminiRequestError, "Gemini is not configured"):
-                repair("snippet", "finding")
+                repair("snippet", FINDING, ASSESSMENT)
         urlopen.assert_not_called()
 
     @patch("repair.ai_engine.urllib.request.urlopen")
@@ -228,7 +272,7 @@ class GeminiRepairTests(unittest.TestCase):
         urlopen.return_value = response
 
         with self.assertRaisesRegex(GeminiRequestError, "could not read") as error:
-            repair("snippet", "finding")
+            repair("snippet", FINDING, ASSESSMENT)
 
         self.assertEqual(error.exception.kind, "invalid_response")
         self.assertFalse(error.exception.retryable)

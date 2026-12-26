@@ -43,7 +43,8 @@ app.add_middleware(CORSMiddleware, allow_origins=[os.getenv("DASHBOARD_ORIGIN", 
                    allow_methods=["GET", "POST"], allow_headers=["content-type", "x-admin-key"])
 app.include_router(router)
 BACKUP_ROOT = Path(os.getenv("PHOENIX_BACKUP_DIR", Path(__file__).resolve().parent / ".phoenix-backups")).resolve()
-PATCHABLE_FILES = {Path("lib/auth.mjs")}
+PATCHABLE_DIRECTORIES = {"lib", "src", "app", "routes", "controllers", "server"}
+PATCHABLE_SUFFIXES = {".js", ".mjs", ".cjs"}
 
 class ProjectInput(BaseModel):
     name: str = Field(min_length=1, max_length=80)
@@ -73,7 +74,15 @@ def docker_available():
 
 def target_file(relative_file: str, project: str) -> Path:
     rel = Path(relative_file)
-    if rel not in PATCHABLE_FILES or rel.is_absolute() or ".." in rel.parts:
+    if (
+        rel.is_absolute()
+        or ".." in rel.parts
+        or len(rel.parts) < 2
+        or rel.parts[0] not in PATCHABLE_DIRECTORIES
+        or rel.suffix not in PATCHABLE_SUFFIXES
+        or any(part.startswith(".") for part in rel.parts)
+        or any(part in {"test", "tests", "__tests__", "node_modules", "dist", "build"} for part in rel.parts)
+    ):
         raise HTTPException(400, "Finding path is not patchable")
     root = project_target(project)
     candidate = root / rel
@@ -221,15 +230,23 @@ def state(project: str):
     return {
         "events": [{**json.loads(e["data"]), "id": e["id"], "ts": e["ts"], "rule": e["rule"]} for e in events],
         "findings": query(
-            """SELECT id,ts,file,line,message,status,diff,logs,original,patched,
+            """SELECT id,ts,file,line,line_end,message,status,diff,logs,original,patched,
                       decision_by,decision_at,applied_at,application_status,severity,category,
                       repair_status,validation_status,docker_status,semgrep_status,
-                      error_stage,error_message,retryable
+                      error_stage,error_message,retryable,confidence,finding_status,
+                      rule_id,evidence,root_cause,impact,recommended_fix,security_property,
+                      repair_explanation,remaining_risks,fingerprint
                FROM findings WHERE project=? ORDER BY id DESC""",
             (project,),
         ),
+        "proposals": query(
+            """SELECT id,finding_id,attempt,ts,original,diff,patched,explanation,
+                      remaining_risks,validation_status,docker_status,semgrep_status
+               FROM repair_proposals WHERE project=? ORDER BY id DESC""",
+            (project,),
+        ),
         "attempts": query(
-            """SELECT id,finding_id,ts,stage,result,summary,details,retryable
+            """SELECT id,finding_id,ts,stage,result,summary,details,retryable,retry_after_at
                FROM workflow_attempts WHERE project=? ORDER BY id DESC""",
             (project,),
         ),
@@ -258,7 +275,7 @@ def retry_finding_repair(
     if finding["status"] != "detected" or finding["repair_status"] != "failed":
         raise HTTPException(409, "This security issue is not ready for another fix suggestion.")
     latest = query(
-        """SELECT stage,result,retryable FROM workflow_attempts
+        """SELECT stage,result,retryable,retry_after_at FROM workflow_attempts
            WHERE project=? AND finding_id=? ORDER BY id DESC LIMIT 1""",
         (project, fid),
     )
@@ -266,6 +283,14 @@ def retry_finding_repair(
         raise HTTPException(409, "Phoenix cannot retry this step. Review its details first.")
     if latest[0]["stage"] not in {"repair_generation", "patch_validation"}:
         raise HTTPException(409, "This step cannot be retried as a new fix suggestion.")
+    retry_after_at = latest[0]["retry_after_at"]
+    if retry_after_at and retry_after_at > time.time():
+        wait_seconds = int(retry_after_at - time.time() + 0.999)
+        raise HTTPException(
+            429,
+            f"Gemini asked Phoenix to wait {wait_seconds} more seconds before trying again.",
+            headers={"Retry-After": str(wait_seconds)},
+        )
     target = project_target(project)
     if not transition_finding(
         project,
@@ -330,6 +355,7 @@ def approve(project: str, fid: int, actor: str = Depends(admin)):
             error_stage="patch_application",
             error_message=summary,
             retryable=int(retryable),
+            finding_status="unverified",
         )
         record_attempt(
             project,
@@ -453,8 +479,11 @@ def approve(project: str, fid: int, actor: str = Depends(admin)):
     )
 
     try:
-        verification = verify_stages(finding["patched"], finding["file"], target)
-    except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError) as exc:
+        verification = verify_stages(
+            finding["patched"], finding["file"], target,
+            finding.get("rule_id"), finding.get("category"),
+        )
+    except Exception as exc:
         verification = VerificationReport(
             StageResult(
                 "failed",
@@ -495,7 +524,11 @@ def approve(project: str, fid: int, actor: str = Depends(admin)):
 
     try:
         live_findings = scan(target)
-        matching = [item for item in live_findings if item["file"] == finding["file"]]
+        matching = [
+            item for item in live_findings
+            if item["file"] == finding["file"]
+            and (not finding.get("rule_id") or item["rule_id"] == finding["rule_id"])
+        ]
         live_semgrep = StageResult(
             "failed" if matching else "passed",
             "The security issue is still present in the project."
@@ -531,6 +564,7 @@ def approve(project: str, fid: int, actor: str = Depends(admin)):
             application_status="verified", docker_status="passed",
             semgrep_status="passed", logs=verification_report,
             error_stage=None, error_message=None, retryable=0,
+            finding_status="verified_fixed",
         )
         record_attempt(
             project,
@@ -578,6 +612,7 @@ def approve(project: str, fid: int, actor: str = Depends(admin)):
             error_stage=failed_stage,
             error_message=failed_result.details[:1000],
             retryable=int(failed_result.retryable),
+            finding_status="verification_failed",
         )
         record_attempt(
             project,
@@ -607,6 +642,7 @@ def approve(project: str, fid: int, actor: str = Depends(admin)):
         error_stage="patch_application",
         error_message="Phoenix could not confirm that the original file was restored.",
         retryable=0,
+        finding_status="unverified",
     )
     record_attempt(
         project,
@@ -643,7 +679,7 @@ def reject(project: str, fid: int, actor: str = Depends(admin)):
 def retest(project: str, fid: int, actor: str = Depends(admin)):
     """Re-tests a saved proposal in a temporary copy without applying it."""
     rows = query(
-        "SELECT file,patched,status FROM findings WHERE id=? AND project=?",
+        "SELECT file,patched,status,rule_id,category FROM findings WHERE id=? AND project=?",
         (fid, project),
     )
     if not rows:
@@ -652,7 +688,13 @@ def retest(project: str, fid: int, actor: str = Depends(admin)):
         raise HTTPException(409, "There is no saved fix to test yet.")
     target = project_target(project)
     try:
-        report = verify_stages(rows[0]["patched"], rows[0]["file"], target)
+        report = verify_stages(
+            rows[0]["patched"],
+            rows[0]["file"],
+            target,
+            rows[0]["rule_id"],
+            rows[0]["category"],
+        )
     except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError) as exc:
         report = VerificationReport(
             StageResult(
