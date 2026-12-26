@@ -28,7 +28,12 @@ from verification.test_runner import StageResult, VerificationReport
 
 
 TEST_WEBSITE = PROJECT.parent / "Phoenix-Test-Website"
-ORIGINAL_SOURCE = (TEST_WEBSITE / "lib/auth.mjs").read_text()
+ORIGINAL_SOURCE = """// !!! DELIBERATELY VULNERABLE: SQL injection. Local demo only. !!!
+export function login(db, username, passwordHash) {
+ const sql = `SELECT id, username FROM users WHERE username = '${username}' AND password_hash = '${passwordHash}'`;
+ return db.prepare(sql).get() || null;
+}
+"""
 PATCHED_SOURCE = ORIGINAL_SOURCE.replace(
     "const sql = `SELECT id, username FROM users WHERE username = '${username}' AND password_hash = '${passwordHash}'`;\n"
     "  return db.prepare(sql).get() || null;",
@@ -51,6 +56,7 @@ class ApprovalWorkflowTests(unittest.TestCase):
                 ".env", ".env.*", ".git", ".next", "node_modules", "*.db", "*.sqlite*"
             ),
         )
+        (self.target / "lib/auth.mjs").write_text(ORIGINAL_SOURCE)
         self.backups = self.root / "backups"
         self.database = self.root / "state.db"
         models.DB = str(self.database)

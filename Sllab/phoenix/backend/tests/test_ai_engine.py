@@ -219,7 +219,13 @@ class GeminiRepairTests(unittest.TestCase):
 
     @patch("repair.ai_engine.urllib.request.urlopen")
     def test_malformed_model_response_is_rejected_without_retry(self, urlopen):
-        urlopen.return_value = success_response('{"other":"value"}')
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps({
+            "candidates": [{
+                "content": {"parts": [{"text": '{"other":"value"}'}]}
+            }]
+        }).encode()
+        urlopen.return_value = response
 
         with self.assertRaisesRegex(GeminiRequestError, "could not read") as error:
             repair("snippet", "finding")

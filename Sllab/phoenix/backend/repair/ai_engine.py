@@ -42,6 +42,8 @@ def _read_error(error: HTTPError) -> tuple[str, str, float | None]:
         body = json.loads(error.read().decode("utf-8"))
     except (AttributeError, OSError, UnicodeDecodeError, json.JSONDecodeError):
         body = {}
+    finally:
+        error.close()
     info = body.get("error", {}) if isinstance(body, dict) else {}
     if not isinstance(info, dict):
         info = {}
