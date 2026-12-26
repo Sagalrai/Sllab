@@ -2,7 +2,7 @@
 TESTS = r"""
 import assert from 'node:assert';
 import Database from '/opt/node_modules/better-sqlite3/lib/index.js';
-import { login } from './auth.mjs';
+import { login } from './lib/auth.mjs';
 const db = new Database(':memory:');
 db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT, password_hash TEXT)");
 const add = db.prepare("INSERT INTO users (username, password_hash) VALUES (?, ?)");

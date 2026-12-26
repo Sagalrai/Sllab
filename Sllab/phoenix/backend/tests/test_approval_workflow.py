@@ -1,0 +1,338 @@
+import difflib
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+BACKEND = Path(__file__).resolve().parents[1]
+PROJECT = BACKEND.parent
+sys.path.insert(0, str(BACKEND))
+
+import database.models as models
+
+TEST_DATABASE_ROOT = tempfile.TemporaryDirectory(prefix="phoenix-approval-db-")
+models.DB = str(Path(TEST_DATABASE_ROOT.name) / "phoenix-test.db")
+os.environ["PHOENIX_ADMIN_KEY"] = "test-admin-key-long-enough"
+os.environ["PHOENIX_ADMIN_ID"] = "test-developer"
+
+import main
+import analysis.findings as pipeline
+from repair.patch_generator import sha
+
+
+TEST_WEBSITE = PROJECT.parent / "Phoenix-Test-Website"
+ORIGINAL_SOURCE = (TEST_WEBSITE / "lib/auth.mjs").read_text()
+PATCHED_SOURCE = ORIGINAL_SOURCE.replace(
+    "const sql = `SELECT id, username FROM users WHERE username = '${username}' AND password_hash = '${passwordHash}'`;\n"
+    "  return db.prepare(sql).get() || null;",
+    "const sql = `SELECT id, username FROM users WHERE username = ? AND password_hash = ?`;\n"
+    "  return db.prepare(sql).get(username, passwordHash) || null;",
+)
+if PATCHED_SOURCE == ORIGINAL_SOURCE:
+    raise RuntimeError("Approval tests could not prepare the known safe demo replacement")
+
+
+class ApprovalWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="phoenix-approval-")
+        self.root = Path(self.temporary.name)
+        self.target = self.root / "Phoenix-Test-Website"
+        shutil.copytree(
+            TEST_WEBSITE,
+            self.target,
+            ignore=shutil.ignore_patterns(
+                ".env", ".env.*", ".git", ".next", "node_modules", "*.db", "*.sqlite*"
+            ),
+        )
+        self.backups = self.root / "backups"
+        self.database = self.root / "state.db"
+        models.DB = str(self.database)
+        models.init()
+        self.backup_roots = patch.object(main, "BACKUP_ROOT", self.backups)
+        import project_registry
+        self.target_roots = patch.object(project_registry, "TARGET_ROOT", self.root)
+        self.backup_roots.start()
+        self.target_roots.start()
+        models.query(
+            """INSERT OR REPLACE INTO projects(id,name,target_path,created_at,gemini_enabled)
+               VALUES(?,?,?,?,1)""",
+            ("demo", "Phoenix Test Website", str(self.target), 1.0),
+        )
+        self.addCleanup(self.temporary.cleanup)
+        self.addCleanup(self.backup_roots.stop)
+        self.addCleanup(self.target_roots.stop)
+        self.client = TestClient(main.app)
+        self.headers = {"x-admin-key": "test-admin-key-long-enough"}
+        self.original_path = self.target / "lib/auth.mjs"
+        self.original_bytes = self.original_path.read_bytes()
+
+    def seed_finding(self, file="lib/auth.mjs"):
+        relative = Path(file)
+        source = (self.target / relative).read_text() if file == "lib/auth.mjs" else ORIGINAL_SOURCE
+        proposed = PATCHED_SOURCE if file == "lib/auth.mjs" else PATCHED_SOURCE
+        diff = "".join(difflib.unified_diff(
+            source.splitlines(True), proposed.splitlines(True), "a/lib/auth.mjs", "b/lib/auth.mjs"
+        ))
+        finding_id = models.query(
+            """INSERT INTO findings(project,ts,file,line,message,status,diff,patched,base_sha,logs,
+               original,application_status) VALUES(?,?,?,?,?,'awaiting_approval',?,?,?,?,?,'awaiting_approval')""",
+            (
+                "demo", 1.0, file, 3, "SQL injection in login",
+                diff, proposed, sha(source),
+                "Proposed patch passed isolated tests and Semgrep rescan.",
+                source,
+            ),
+        )
+        return finding_id
+
+    def get_finding(self, finding_id):
+        return models.query(
+            "SELECT * FROM findings WHERE id=? AND project='demo'", (finding_id,)
+        )[0]
+
+    def test_approval_applies_exact_proposal_and_verifies_in_isolation(self):
+        finding_id = self.seed_finding()
+
+        response = self.client.post(
+            f"/projects/demo/findings/{finding_id}/approve", headers=self.headers
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["status"], "verified")
+        self.assertEqual(self.original_path.read_text(), PATCHED_SOURCE)
+        finding = self.get_finding(finding_id)
+        self.assertEqual(finding["status"], "verified")
+        self.assertEqual(finding["application_status"], "verified")
+        self.assertEqual(finding["decision_by"], "test-developer")
+        self.assertIsNotNone(finding["decision_at"])
+        self.assertIsNotNone(finding["applied_at"])
+        backup = self.backups / str(finding_id) / "lib/auth.mjs"
+        self.assertEqual(backup.read_bytes(), self.original_bytes)
+        self.assertEqual(backup.parent.parent.stat().st_mode & 0o777, 0o700)
+        self.assertIn("# tests 2", finding["logs"])
+        self.assertIn("6 checks passed", finding["logs"])
+        self.assertIn("Semgrep rescan: PASS (0 findings)", finding["logs"])
+        self.assertIn("Original target Semgrep rescan: PASS", finding["logs"])
+        self.assertFalse(any(f["file"] == "lib/auth.mjs" for f in main.scan(self.target)))
+        audit = models.query(
+            "SELECT message FROM timeline WHERE project='demo' ORDER BY id", ()
+        )
+        self.assertTrue(any("approved by test-developer" in item["message"] for item in audit))
+        dashboard_state = self.client.get("/projects/demo/state", headers=self.headers).json()
+        displayed = next(item for item in dashboard_state["findings"] if item["id"] == finding_id)
+        self.assertEqual(displayed["status"], "verified")
+        self.assertTrue(displayed["diff"])
+        self.assertIn("Original target Semgrep rescan: PASS", displayed["logs"])
+        self.assertTrue(any(f"finding {finding_id}" in item["message"] for item in dashboard_state["timeline"]))
+
+        duplicate = self.client.post(
+            f"/projects/demo/findings/{finding_id}/approve", headers=self.headers
+        )
+        self.assertEqual(duplicate.status_code, 409)
+        self.assertEqual(self.original_path.read_text(), PATCHED_SOURCE)
+
+    def test_rejection_records_actor_and_preserves_original(self):
+        finding_id = self.seed_finding()
+
+        response = self.client.post(
+            f"/projects/demo/findings/{finding_id}/reject", headers=self.headers
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["status"], "rejected")
+        self.assertEqual(self.original_path.read_bytes(), self.original_bytes)
+        finding = self.get_finding(finding_id)
+        self.assertEqual(finding["decision_by"], "test-developer")
+        self.assertIsNotNone(finding["decision_at"])
+        self.assertEqual(finding["application_status"], "rejected")
+        audit = models.query("SELECT message FROM timeline WHERE project='demo'", ())
+        self.assertTrue(any("rejected by test-developer" in item["message"] for item in audit))
+
+        duplicate = self.client.post(
+            f"/projects/demo/findings/{finding_id}/reject", headers=self.headers
+        )
+        self.assertEqual(duplicate.status_code, 409)
+
+    def test_stale_patch_is_rejected_without_overwriting_target(self):
+        finding_id = self.seed_finding()
+        changed = self.original_bytes + b"\n// changed after review\n"
+        self.original_path.write_bytes(changed)
+
+        response = self.client.post(
+            f"/projects/demo/findings/{finding_id}/approve", headers=self.headers
+        )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(self.original_path.read_bytes(), changed)
+        self.assertEqual(self.get_finding(finding_id)["status"], "failed")
+        self.assertFalse(self.backups.exists())
+
+    def test_post_application_failure_restores_backup(self):
+        finding_id = self.seed_finding()
+        with patch.object(main, "verify", return_value=(False, "simulated test failure")):
+            response = self.client.post(
+                f"/projects/demo/findings/{finding_id}/approve", headers=self.headers
+            )
+
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(response.json()["detail"]["status"], "rolled_back")
+        self.assertEqual(self.original_path.read_bytes(), self.original_bytes)
+        finding = self.get_finding(finding_id)
+        self.assertEqual(finding["status"], "rolled_back")
+        self.assertEqual(finding["application_status"], "rolled_back")
+        self.assertIn("simulated test failure", finding["logs"])
+        self.assertEqual(
+            (self.backups / str(finding_id) / "lib/auth.mjs").read_bytes(),
+            self.original_bytes,
+        )
+
+    def test_path_traversal_is_rejected_and_original_is_untouched(self):
+        outside = self.root / "outside.mjs"
+        outside.write_text("must remain untouched")
+        finding_id = self.seed_finding("../outside.mjs")
+
+        response = self.client.post(
+            f"/projects/demo/findings/{finding_id}/approve", headers=self.headers
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.original_path.read_bytes(), self.original_bytes)
+        self.assertEqual(outside.read_text(), "must remain untouched")
+        self.assertEqual(self.get_finding(finding_id)["status"], "failed")
+
+    def test_approval_requires_admin_authentication(self):
+        finding_id = self.seed_finding()
+
+        response = self.client.post(f"/projects/demo/findings/{finding_id}/approve")
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(self.original_path.read_bytes(), self.original_bytes)
+        self.assertEqual(self.get_finding(finding_id)["status"], "awaiting_approval")
+
+    def test_project_creation_is_persisted_and_limited_to_local_target_root(self):
+        target = self.root / "another-app"
+        shutil.copytree(TEST_WEBSITE, target, ignore=shutil.ignore_patterns(
+            ".env", ".env.*", ".git", ".next", "node_modules", "*.db", "*.sqlite*"
+        ))
+
+        response = self.client.post(
+            "/projects",
+            headers=self.headers,
+            json={"name": "Another app", "target_path": str(target)},
+        )
+
+        self.assertEqual(response.status_code, 201, response.text)
+        project = response.json()
+        stored = models.query("SELECT * FROM projects WHERE id=?", (project["id"],))
+        self.assertEqual(stored[0]["name"], "Another app")
+        self.assertEqual(Path(stored[0]["target_path"]), target)
+        self.assertEqual(stored[0]["gemini_enabled"], 0)
+        self.assertFalse(project["gemini_enabled"])
+        self.assertEqual(project["target_name"], "another-app")
+
+        enabled = self.client.post(
+            f"/projects/{project['id']}/gemini",
+            headers=self.headers,
+            json={"allow_gemini": True},
+        )
+        self.assertEqual(enabled.status_code, 200, enabled.text)
+        self.assertTrue(models.query(
+            "SELECT gemini_enabled FROM projects WHERE id=?", (project["id"],)
+        )[0]["gemini_enabled"])
+
+        outside = self.root.parent / f"outside-{self.root.name}"
+        outside.mkdir()
+        rejected = self.client.post(
+            "/projects",
+            headers=self.headers,
+            json={"name": "Outside", "target_path": str(outside)},
+        )
+        self.assertEqual(rejected.status_code, 400)
+
+        import project_registry
+        with patch.object(project_registry, "TARGET_ROOT", PROJECT.parent.parent):
+            product_parent = self.client.post(
+                "/projects",
+                headers=self.headers,
+                json={"name": "Phoenix source", "target_path": str(PROJECT.parent)},
+            )
+        self.assertEqual(product_parent.status_code, 400)
+
+    def test_manual_scan_queues_the_registered_local_target(self):
+        with patch.object(main, "investigate") as investigate:
+            response = self.client.post("/projects/demo/scan", headers=self.headers)
+
+        self.assertEqual(response.status_code, 202, response.text)
+        self.assertEqual(response.json()["status"], "queued")
+        investigate.assert_called_once_with("demo", self.target)
+
+    def test_detection_proposal_and_isolated_verification_wait_for_approval(self):
+        diff = "".join(difflib.unified_diff(
+            ORIGINAL_SOURCE.splitlines(True),
+            PATCHED_SOURCE.splitlines(True),
+            "a/lib/auth.mjs",
+            "b/lib/auth.mjs",
+        ))
+        proposal = {
+            "diff": diff,
+            "patched": PATCHED_SOURCE,
+            "original": ORIGINAL_SOURCE,
+            "base_sha": sha(ORIGINAL_SOURCE),
+        }
+
+        with patch.object(pipeline, "generate", return_value=proposal):
+            pipeline.investigate("demo", self.target)
+
+        findings = models.query("SELECT * FROM findings WHERE project='demo'", ())
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["status"], "awaiting_approval")
+        self.assertEqual(findings[0]["application_status"], "awaiting_approval")
+        self.assertIn("6 checks passed", findings[0]["logs"])
+        self.assertIn("Semgrep rescan: PASS", findings[0]["logs"])
+        self.assertEqual(self.original_path.read_bytes(), self.original_bytes)
+
+    def test_pipeline_failure_marks_proposal_and_application_failed(self):
+        finding = {
+            "file": "lib/auth.mjs",
+            "line": 3,
+            "message": "SQL interpolation",
+            "severity": "high",
+            "category": "Injection",
+        }
+        with patch.object(pipeline, "scan", return_value=[finding]), patch.object(
+            pipeline, "generate", side_effect=RuntimeError("repair unavailable")
+        ):
+            pipeline.investigate("demo", self.target)
+
+        stored = models.query("SELECT * FROM findings WHERE project='demo'", ())[0]
+        self.assertEqual(stored["status"], "failed")
+        self.assertEqual(stored["application_status"], "failed")
+        self.assertIn("repair unavailable", stored["logs"])
+
+    def test_scanning_without_gemini_consent_keeps_the_finding_local(self):
+        models.query("UPDATE projects SET gemini_enabled=0 WHERE id='demo'")
+        finding = {
+            "file": "lib/auth.mjs",
+            "line": 3,
+            "message": "SQL interpolation",
+            "severity": "high",
+            "category": "Injection",
+        }
+        with patch.object(pipeline, "scan", return_value=[finding]), patch.object(
+            pipeline, "generate"
+        ) as generate:
+            pipeline.investigate("demo", self.target)
+
+        stored = models.query("SELECT * FROM findings WHERE project='demo'", ())[0]
+        self.assertEqual(stored["status"], "detected")
+        self.assertEqual(stored["application_status"], "not_requested")
+        generate.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

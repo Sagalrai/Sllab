@@ -2,7 +2,7 @@ import json
 import os
 import unittest
 from unittest.mock import MagicMock, patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 from repair.ai_engine import repair
 
@@ -39,7 +39,7 @@ class GeminiRepairTests(unittest.TestCase):
         self.assertEqual(request.get_header("X-goog-api-key"), "test-key-not-for-logging")
         self.assertNotIn("test-key-not-for-logging", request.full_url)
         self.assertIn("gemini-2.5-flash:generateContent", request.full_url)
-        self.assertEqual(urlopen.call_args.kwargs["timeout"], 45)
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 90)
 
     @patch("repair.ai_engine.urllib.request.urlopen")
     def test_http_errors_are_sanitized(self, urlopen):
@@ -50,6 +50,14 @@ class GeminiRepairTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, r"Gemini API request failed \(HTTP 403\)") as error:
             repair("snippet", "finding")
         self.assertNotIn("secret", str(error.exception))
+
+    @patch("repair.ai_engine.urllib.request.urlopen")
+    def test_network_errors_are_sanitized(self, urlopen):
+        urlopen.side_effect = URLError("failed with test-key-not-for-logging")
+
+        with self.assertRaisesRegex(RuntimeError, "Gemini API request failed") as error:
+            repair("snippet", "finding")
+        self.assertNotIn("test-key-not-for-logging", str(error.exception))
 
     def test_missing_key_fails_before_network_request(self):
         with patch.dict(os.environ, {"GEMINI_API_KEY": ""}), patch(

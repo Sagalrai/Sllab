@@ -1,0 +1,6 @@
+node_modules
+.next
+.phoenix-build
+.env*
+.git
+npm-debug.log

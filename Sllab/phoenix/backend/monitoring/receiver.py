@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 from analysis.findings import investigate
 from database.models import query, log
 from monitoring.log_analyzer import analyze
+from project_registry import project_target
 
 router = APIRouter()
 
@@ -19,7 +20,10 @@ def project_of(authorization: str = Header("")):
     try:
         claims = jwt.decode(authorization.removeprefix("Bearer "), os.environ["PHOENIX_JWT_SECRET"],
                             algorithms=["HS256"], options={"require": ["exp", "project"]})
-        return claims["project"]
+        project = claims["project"]
+        if not isinstance(project, str) or not query("SELECT id FROM projects WHERE id=?", (project,)):
+            raise HTTPException(401, "Invalid agent project")
+        return project
     except jwt.PyJWTError:
         raise HTTPException(401, "Invalid agent token")
 
@@ -43,5 +47,5 @@ def receive(event: Event, tasks: BackgroundTasks, authorization: str = Header(""
     if rule:
         log(project, f"Suspicious login from {event.ip}: {rule} (HTTP {event.status})")
     if repairable:
-        tasks.add_task(investigate, project)
+        tasks.add_task(investigate, project, project_target(project))
     return {"suspicious": bool(rule)}

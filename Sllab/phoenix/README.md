@@ -1,37 +1,68 @@
-# Phoenix: Detect. Investigate. Repair.
-**`demo-app` is deliberately vulnerable. Run it locally only.**
+# Phoenix
 
-## Run the full demo
-Needs Docker, Python 3.11+. First-time downloads may take longer than the setup itself.
+Phoenix is a local security platform. The dashboard, API, scanner, monitoring receiver, repair proposal flow, and SQLite state live here. The intentionally vulnerable sample app is separate, in `../Phoenix-Test-Website/`.
 
-1. `cp .env.example .env`, then fill in the Gemini API key and both secrets.
-2. Backend:
+Phoenix assesses explicitly registered **local source directories**. It does not probe arbitrary remote hosts. A separately hosted app can send authenticated monitoring events to the local Phoenix API using the Phoenix agent token.
 
-       docker build -t phoenix-sandbox docker/test-environment
-       cd backend && python -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
-       python main.py token     # reads ../.env; paste the token into PHOENIX_AGENT_TOKEN there
-       uvicorn main:app --host 0.0.0.0 --port 8000
+## Local setup
 
-   `--host 0.0.0.0` lets the demo container reach the API. Use a trusted network or firewall port 8000.
-3. In a second terminal at the repo root: `docker compose up`
+Requirements: Python 3.11+, Node.js 20 (the sample target has a native SQLite dependency), Docker Engine (isolated verification), and a Gemini API key to generate repair proposals.
 
-## Judge script
-1. Open http://localhost:3001 and enter `PHOENIX_ADMIN_KEY`.
-2. At http://localhost:3010, sign in with username `' OR 1=1 --` and any password. You are in as admin.
-3. Watch Incidents, Vulnerabilities, then Repairs.
-4. Click **Approve patch**, then repeat the attack: it now fails.
+1. Configure the local secrets:
 
-Reset between runs: `git checkout demo-app/lib/auth.mjs` (run `git init && git add . && git commit -m base` first).
+       cp .env.example .env
 
-## Demo store
-Store: http://localhost:3010. Admin: http://localhost:3010/admin.
-Fake accounts: `admin` and `alice`, password = `DEMO_PASSWORD` (set in `.env`).
-Delete `demo-app/store.db` to reseed.
+   Set `GEMINI_API_KEY`, `PHOENIX_JWT_SECRET`, and `PHOENIX_ADMIN_KEY` in `.env`. Generate the two secrets with `openssl rand -hex 32`. Phoenix reads secrets on the backend only; it never sends them to the dashboard.
+2. Install backend and dashboard dependencies:
 
-Flow: sign in to /admin, check "PHOENIX: connected", run **SQL injection test input**, open the PHOENIX
-dashboard, compare original and patched code, approve, press **Re-run tests**, then run the scenario again.
+       python3 -m venv backend/.venv
+       backend/.venv/bin/pip install -r backend/requirements.txt
+       cd dashboard && npm ci && cd ..
+3. Start Phoenix:
 
-Planted flaw: SQL injection in `lib/auth.mjs`. Customer login also has no rate limit (detected, not repaired).
+       ./start.sh
 
-## Limits
-One rule set, one function-level repair, polling instead of websockets, a single shared admin key.
+   The script starts the backend and dashboard on loopback. Stop both with Ctrl-C.
+
+Dashboard: <http://localhost:3001>
+
+Backend health: <http://localhost:8000/health>
+
+Backend API docs: <http://localhost:8000/docs>
+
+The SQLite database remains at `backend/phoenix.db`; isolated repair backups are stored separately under `backend/.phoenix-backups/`. Both are ignored by Git.
+
+## Register and scan a local project
+
+Open the dashboard, enter `PHOENIX_ADMIN_KEY`, then use **Projects → Add local target**. Enter a project name and an existing local directory path. Targets must be under `PHOENIX_TARGET_ROOT` (by default, the directory containing `Phoenix-Test-Website`), and contain `lib/` and `package.json`. Phoenix rejects paths inside or above its own product directory.
+
+Choose **Scan source** to run the configured Semgrep rules on that local source checkout. Findings and scan history come from the backend database. Gemini repair is opt-in per new project and can be disabled or re-enabled from its project card; when enabled, matching function snippets may be sent to the configured Gemini API. The sample project stays enabled to preserve the existing workflow. With Gemini disabled, Phoenix stores the finding locally and does not request a proposal. The current repair validator is intentionally narrow: it only permits the existing SQL-injection repair shape in `lib/auth.mjs`. Proposals are checked, then tested in a disposable Docker container with networking disabled. A passing proposal still waits for explicit human approval. Approval rechecks the source hash, backs it up, applies it atomically, reruns tests and Semgrep, and rolls back if post-apply checks fail.
+
+`PHOENIX_TARGET` selects the default sample project; `PHOENIX_TARGET_ROOT` controls which local directories can be registered. Relative paths in `.env` resolve from `backend/`.
+
+## Connect application monitoring
+
+The event receiver accepts signed agent events at `POST /events`; the JWT project claim selects a registered project. The token for the sample project is generated locally:
+
+       cd backend
+       python main.py token
+
+For another registered project, pass its project ID: `python main.py token <project-id>`. Tokens expire after seven days. Configure the target app's server environment with `PHOENIX_URL=http://localhost:8000` and `PHOENIX_AGENT_TOKEN=<generated-token>`. The agent reports login metadata only; it does not transmit passwords.
+
+The separate sample site can be started independently:
+
+       cd ../Phoenix-Test-Website
+       cp .env.example .env.local
+       npm ci
+       npm run dev
+
+Set `PHOENIX_AGENT_TOKEN` in its `.env.local` if you want its monitoring adapter connected. The sample site is deliberately vulnerable; run it locally only. Its frontend, backend, database, and styles are not part of the Phoenix dashboard or Phoenix server.
+
+## Configuration and safeguards
+
+- Backend: `http://localhost:8000`; dashboard: `http://localhost:3001`.
+- The API and dashboard bind to loopback by default. Keep them local; do not expose the admin key.
+- The dashboard keeps the admin key in memory only. API health reports whether Gemini is configured, never the key.
+- Docker is used only by the isolated verification runner. The Phoenix backend itself runs on the host and does not receive a Docker socket through Compose.
+- Without Docker, scans and findings still work, but isolated verification will report an explicit failure.
+- `docker-compose.yml` is intentionally not used to start the backend: keeping verification on the host avoids granting the dashboard/backend container access to the host Docker socket. `./start.sh` starts the complete local product.

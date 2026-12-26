@@ -1,14 +1,23 @@
-"""Runs the local Semgrep rule over the target app's lib/ folder."""
-import json, os, subprocess
+"""Runs the local Semgrep rule over a target app's lib/ folder."""
+import json, os, shutil, subprocess, sys
 from pathlib import Path
+from project_registry import DEFAULT_TARGET
 
-TARGET = Path(os.getenv("PHOENIX_TARGET", "../demo-app")).resolve()
+TARGET = DEFAULT_TARGET
 
-def scan():
+def scan(target: Path = TARGET):
+    target = target.resolve()
     rules = Path(__file__).with_name("rules.yml")
-    p = subprocess.run(["semgrep", "--config", str(rules), "--json", "--metrics=off", "--disable-version-check", str(TARGET / "lib")],
+    executable = shutil.which("semgrep") or str(Path(sys.executable).with_name("semgrep"))
+    p = subprocess.run([executable, "--config", str(rules), "--json", "--metrics=off", "--disable-version-check", str(target / "lib")],
                        capture_output=True, text=True, timeout=120)
     if p.returncode not in (0, 1):
         raise RuntimeError(f"Semgrep failed: {p.stderr[-500:]}")
-    return [{"file": str(Path(r["path"]).resolve().relative_to(TARGET)), "line": r["start"]["line"],
-             "message": r["extra"]["message"]} for r in json.loads(p.stdout)["results"]]
+    severity = {"ERROR": "high", "WARNING": "medium", "INFO": "low"}
+    return [{
+        "file": str(Path(r["path"]).resolve().relative_to(target)),
+        "line": r["start"]["line"],
+        "message": r["extra"]["message"],
+        "severity": severity.get(r["extra"].get("severity", "WARNING"), "medium"),
+        "category": "Injection",
+    } for r in json.loads(p.stdout)["results"]]

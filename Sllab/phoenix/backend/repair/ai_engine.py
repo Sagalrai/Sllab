@@ -37,7 +37,7 @@ def repair(snippet: str, message: str) -> str:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=45) as response:
+        with urllib.request.urlopen(request, timeout=90) as response:
             body = json.loads(response.read().decode("utf-8"))
         text = body["candidates"][0]["content"]["parts"][0]["text"]
         replacement = json.loads(text)["replacement"]

@@ -1,6 +1,10 @@
 .env
+.env.*
+!.env.example
 *.db
 node_modules
 .next
+.phoenix-build
 __pycache__
 .venv
+.phoenix-backups/
