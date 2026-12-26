@@ -1,0 +1,6 @@
+rules:
+  - id: phoenix-sql-template-injection
+    languages: [javascript]
+    severity: ERROR
+    message: SQL built by interpolating variables into a template literal
+    pattern-regex: "(SELECT|INSERT|UPDATE|DELETE)\\b[^`]*\\$\\{"

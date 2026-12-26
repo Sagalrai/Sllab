@@ -1,0 +1,9 @@
+:root { color-scheme: dark; --bg:#0d1714; --panel:#14231e; --line:#264037; --text:#e4efe9; --ok:#58d68d; --bad:#ff7a6b; }
+body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui; }
+main { max-width:900px; margin:auto; padding:24px; }
+nav { display:flex; flex-wrap:wrap; gap:4px; border-bottom:1px solid var(--line); margin-bottom:16px; }
+button, input { font:inherit; color:inherit; background:var(--panel); border:1px solid var(--line); border-radius:4px; padding:7px 14px; }
+button[aria-pressed=true], .approve { background:var(--ok); color:var(--bg); }
+article { border-bottom:1px solid var(--line); padding:12px 0; }
+pre { background:var(--panel); padding:12px; overflow-x:auto; }
+.add { color:var(--ok); } .del { color:var(--bad); }

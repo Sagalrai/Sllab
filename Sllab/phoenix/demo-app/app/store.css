@@ -1,0 +1,9 @@
+body{margin:0;font:15px/1.5 system-ui;background:#f6f7f9;color:#1c2430}
+header,main{max-width:960px;margin:auto;padding:16px}
+header,nav{display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+button,input,select{font:inherit;padding:7px 12px;border:1px solid #c9d0da;border-radius:6px;background:#fff}
+button{background:#2845c7;border-color:#2845c7;color:#fff;cursor:pointer}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:16px}
+.card{background:#fff;border:1px solid #e1e5eb;border-radius:8px;padding:16px;overflow-x:auto}
+.icon{font-size:64px;text-align:center}
+form{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
