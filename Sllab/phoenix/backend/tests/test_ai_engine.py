@@ -1,10 +1,41 @@
+import io
 import json
 import os
 import unittest
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError, URLError
 
-from repair.ai_engine import repair
+from repair.ai_engine import GeminiRequestError, repair
+
+
+REPLACEMENT = (
+    "export function login(db, username, passwordHash) {\n"
+    "  return db.prepare('SELECT id FROM users WHERE username = ? AND password_hash = ?')"
+    ".get(username, passwordHash) || null;\n}"
+)
+
+
+def success_response(replacement=REPLACEMENT):
+    response = MagicMock()
+    response.__enter__.return_value.read.return_value = json.dumps({
+        "candidates": [{
+            "content": {
+                "parts": [{
+                    "text": json.dumps({"replacement": replacement})
+                }]
+            }
+        }]
+    }).encode()
+    return response
+
+
+def http_error(code, *, headers=None, status="", message=""):
+    body = json.dumps({
+        "error": {"status": status, "message": message}
+    }).encode()
+    return HTTPError(
+        "https://example.invalid/", code, "test response", headers or {}, io.BytesIO(body)
+    )
 
 
 class GeminiRepairTests(unittest.TestCase):
@@ -18,65 +49,184 @@ class GeminiRepairTests(unittest.TestCase):
 
     @patch("repair.ai_engine.urllib.request.urlopen")
     def test_sends_key_in_header_and_returns_replacement_from_json(self, urlopen):
-        replacement = "export function login(db, username, passwordHash) {\n  return db.prepare('SELECT id, username FROM users WHERE username = ? AND password_hash = ?').get(username, passwordHash) || null;\n}"
-        response_body = json.dumps({
-            "candidates": [{
-                "content": {
-                    "parts": [{
-                        "text": json.dumps({"replacement": replacement})
-                    }]
-                }
-            }]
-        }).encode()
-        response = MagicMock()
-        response.__enter__.return_value.read.return_value = response_body
-        urlopen.return_value = response
+        urlopen.return_value = success_response()
 
         result = repair("vulnerable snippet", "SQL injection")
 
-        self.assertEqual(result, replacement)
+        self.assertEqual(result, REPLACEMENT)
         request = urlopen.call_args.args[0]
         self.assertEqual(request.get_header("X-goog-api-key"), "test-key-not-for-logging")
         self.assertNotIn("test-key-not-for-logging", request.full_url)
         self.assertIn("gemini-2.5-flash:generateContent", request.full_url)
-        self.assertEqual(urlopen.call_args.kwargs["timeout"], 90)
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 30)
+        urlopen.assert_called_once()
 
+    @patch("repair.ai_engine.time.sleep")
     @patch("repair.ai_engine.urllib.request.urlopen")
-    def test_http_errors_are_sanitized(self, urlopen):
-        urlopen.side_effect = HTTPError(
-            "https://example.invalid/?key=secret", 403, "forbidden", {}, None
-        )
+    def test_retries_a_timeout_with_exponential_backoff(self, urlopen, sleep):
+        urlopen.side_effect = [TimeoutError("timeout"), success_response()]
+        on_retry = MagicMock()
 
-        with self.assertRaisesRegex(RuntimeError, r"Gemini API request failed \(HTTP 403\)") as error:
-            repair("snippet", "finding")
-        self.assertNotIn("secret", str(error.exception))
+        self.assertEqual(repair("snippet", "finding", on_retry), REPLACEMENT)
 
+        self.assertEqual(urlopen.call_count, 2)
+        sleep.assert_called_once_with(1)
+        on_retry.assert_called_once_with(1, 1, "timeout")
+
+    @patch("repair.ai_engine.time.sleep")
     @patch("repair.ai_engine.urllib.request.urlopen")
-    def test_network_errors_are_sanitized(self, urlopen):
+    def test_retries_temporary_network_errors_and_redacts_details(self, urlopen, sleep):
         urlopen.side_effect = URLError("failed with test-key-not-for-logging")
 
-        with self.assertRaisesRegex(RuntimeError, "Gemini API request failed") as error:
+        with self.assertRaises(GeminiRequestError) as error:
             repair("snippet", "finding")
+
+        self.assertEqual(error.exception.kind, "network")
+        self.assertTrue(error.exception.retryable)
+        self.assertEqual(error.exception.attempts, 3)
+        self.assertEqual(urlopen.call_count, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
         self.assertNotIn("test-key-not-for-logging", str(error.exception))
+        self.assertIn("3 times", str(error.exception))
+
+    @patch("repair.ai_engine.time.sleep")
+    @patch("repair.ai_engine.urllib.request.urlopen")
+    def test_retries_server_errors_before_returning_a_success(self, urlopen, sleep):
+        urlopen.side_effect = [
+            http_error(503),
+            http_error(503),
+            success_response(),
+        ]
+
+        self.assertEqual(repair("snippet", "finding"), REPLACEMENT)
+
+        self.assertEqual(urlopen.call_count, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
+
+    @patch("repair.ai_engine.time.sleep")
+    @patch("repair.ai_engine.urllib.request.urlopen")
+    def test_honors_retry_after_for_rate_limits(self, urlopen, sleep):
+        urlopen.side_effect = [
+            http_error(429, headers={"Retry-After": "4"}),
+            success_response(),
+        ]
+
+        self.assertEqual(repair("snippet", "finding"), REPLACEMENT)
+
+        sleep.assert_called_once_with(4.0)
+        self.assertEqual(urlopen.call_count, 2)
+
+    @patch("repair.ai_engine.time.sleep")
+    @patch("repair.ai_engine.urllib.request.urlopen")
+    def test_honors_google_retry_info_when_header_is_missing(self, urlopen, sleep):
+        error = HTTPError(
+            "https://example.invalid/",
+            429,
+            "rate limit",
+            {},
+            io.BytesIO(json.dumps({
+                "error": {
+                    "status": "RESOURCE_EXHAUSTED",
+                    "details": [{
+                        "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                        "retryDelay": "3s",
+                    }],
+                }
+            }).encode()),
+        )
+        urlopen.side_effect = [error, success_response()]
+
+        self.assertEqual(repair("snippet", "finding"), REPLACEMENT)
+
+        sleep.assert_called_once_with(3.0)
+
+    @patch("repair.ai_engine.time.sleep")
+    @patch("repair.ai_engine.urllib.request.urlopen")
+    def test_does_not_retry_authentication_errors(self, urlopen, sleep):
+        urlopen.side_effect = http_error(403, message="permission denied")
+
+        with self.assertRaisesRegex(GeminiRequestError, "could not verify its API key") as error:
+            repair("snippet", "finding")
+
+        self.assertEqual(error.exception.kind, "authentication")
+        self.assertFalse(error.exception.retryable)
+        urlopen.assert_called_once()
+        sleep.assert_not_called()
+        self.assertNotIn("test-key-not-for-logging", str(error.exception))
+
+    @patch("repair.ai_engine.time.sleep")
+    @patch("repair.ai_engine.urllib.request.urlopen")
+    def test_api_key_invalid_response_is_classified_as_authentication(self, urlopen, sleep):
+        urlopen.side_effect = http_error(
+            400,
+            status="API_KEY_INVALID",
+            message="API key not valid",
+        )
+
+        with self.assertRaises(GeminiRequestError) as error:
+            repair("snippet", "finding")
+
+        self.assertEqual(error.exception.kind, "authentication")
+        self.assertFalse(error.exception.retryable)
+        urlopen.assert_called_once()
+        sleep.assert_not_called()
+
+    @patch("repair.ai_engine.time.sleep")
+    @patch("repair.ai_engine.urllib.request.urlopen")
+    def test_unavailable_model_has_a_clear_non_retryable_error(self, urlopen, sleep):
+        urlopen.side_effect = http_error(404)
+
+        with self.assertRaisesRegex(GeminiRequestError, "model is not available") as error:
+            repair("snippet", "finding")
+
+        self.assertEqual(error.exception.kind, "model_unavailable")
+        self.assertFalse(error.exception.retryable)
+        urlopen.assert_called_once()
+        sleep.assert_not_called()
+
+    @patch("repair.ai_engine.time.sleep")
+    @patch("repair.ai_engine.urllib.request.urlopen")
+    def test_permanent_request_errors_are_not_retried(self, urlopen, sleep):
+        urlopen.side_effect = http_error(400, message="invalid request")
+
+        with self.assertRaisesRegex(GeminiRequestError, "rejected the repair request"):
+            repair("snippet", "finding")
+
+        urlopen.assert_called_once()
+        sleep.assert_not_called()
+
+    @patch("repair.ai_engine.time.sleep")
+    @patch("repair.ai_engine.urllib.request.urlopen")
+    def test_does_not_retry_before_a_long_rate_limit_instruction(self, urlopen, sleep):
+        urlopen.side_effect = http_error(429, headers={"Retry-After": "120"})
+
+        with self.assertRaises(GeminiRequestError) as error:
+            repair("snippet", "finding")
+
+        self.assertEqual(error.exception.kind, "rate_limit")
+        self.assertTrue(error.exception.retryable)
+        self.assertEqual(error.exception.retry_after, 120)
+        urlopen.assert_called_once()
+        sleep.assert_not_called()
 
     def test_missing_key_fails_before_network_request(self):
         with patch.dict(os.environ, {"GEMINI_API_KEY": ""}), patch(
             "repair.ai_engine.urllib.request.urlopen"
         ) as urlopen:
-            with self.assertRaisesRegex(RuntimeError, "GEMINI_API_KEY is not configured"):
+            with self.assertRaisesRegex(GeminiRequestError, "Gemini is not configured"):
                 repair("snippet", "finding")
         urlopen.assert_not_called()
 
     @patch("repair.ai_engine.urllib.request.urlopen")
-    def test_malformed_model_response_is_rejected(self, urlopen):
-        response = MagicMock()
-        response.__enter__.return_value.read.return_value = json.dumps(
-            {"candidates": [{"content": {"parts": [{"text": '{"other":"value"}'}]}}]}
-        ).encode()
-        urlopen.return_value = response
+    def test_malformed_model_response_is_rejected_without_retry(self, urlopen):
+        urlopen.return_value = success_response('{"other":"value"}')
 
-        with self.assertRaisesRegex(RuntimeError, "Gemini returned an invalid repair response"):
+        with self.assertRaisesRegex(GeminiRequestError, "could not read") as error:
             repair("snippet", "finding")
+
+        self.assertEqual(error.exception.kind, "invalid_response")
+        self.assertFalse(error.exception.retryable)
+        urlopen.assert_called_once()
 
 
 if __name__ == "__main__":

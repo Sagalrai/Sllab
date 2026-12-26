@@ -12,13 +12,13 @@ from pydantic import BaseModel, Field
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
-from analysis.findings import investigate
+from analysis.findings import investigate, retry_repair
 from analysis.semgrep import scan
-from database.models import init, query, log, transition_finding
+from database.models import init, query, log, record_attempt, transition_finding
 from monitoring.receiver import router
 from project_registry import ensure_default_project, project_id, project_target, validate_target_path
 from repair.patch_generator import sha
-from verification.test_runner import verify
+from verification.test_runner import StageResult, VerificationReport, verify_stages
 
 if __name__ == "__main__" and sys.argv[1:2] == ["token"]:
     project = sys.argv[2] if len(sys.argv) == 3 else "demo"
@@ -220,9 +220,74 @@ def state(project: str):
     events = query("SELECT * FROM events WHERE project=? ORDER BY id DESC LIMIT 100", (project,))
     return {
         "events": [{**json.loads(e["data"]), "id": e["id"], "ts": e["ts"], "rule": e["rule"]} for e in events],
-        "findings": query("SELECT id,ts,file,line,message,status,diff,logs,original,patched,decision_by,decision_at,applied_at,application_status,severity,category FROM findings WHERE project=? ORDER BY id DESC", (project,)),
+        "findings": query(
+            """SELECT id,ts,file,line,message,status,diff,logs,original,patched,
+                      decision_by,decision_at,applied_at,application_status,severity,category,
+                      repair_status,validation_status,docker_status,semgrep_status,
+                      error_stage,error_message,retryable
+               FROM findings WHERE project=? ORDER BY id DESC""",
+            (project,),
+        ),
+        "attempts": query(
+            """SELECT id,finding_id,ts,stage,result,summary,details,retryable
+               FROM workflow_attempts WHERE project=? ORDER BY id DESC""",
+            (project,),
+        ),
         "timeline": query("SELECT * FROM timeline WHERE project=? ORDER BY id DESC LIMIT 100", (project,)),
     }
+
+
+@app.post("/projects/{project}/findings/{fid}/repair", status_code=202)
+def retry_finding_repair(
+    project: str,
+    fid: int,
+    tasks: BackgroundTasks,
+    actor: str = Depends(admin),
+):
+    rows = query(
+        """SELECT f.id,f.status,f.repair_status,p.gemini_enabled
+           FROM findings f JOIN projects p ON p.id=f.project
+           WHERE f.id=? AND f.project=?""",
+        (fid, project),
+    )
+    if not rows:
+        raise HTTPException(404, "Security issue not found")
+    finding = rows[0]
+    if not finding["gemini_enabled"]:
+        raise HTTPException(409, "Turn on Gemini for this project before asking for a fix.")
+    if finding["status"] != "detected" or finding["repair_status"] != "failed":
+        raise HTTPException(409, "This security issue is not ready for another fix suggestion.")
+    latest = query(
+        """SELECT stage,result,retryable FROM workflow_attempts
+           WHERE project=? AND finding_id=? ORDER BY id DESC LIMIT 1""",
+        (project, fid),
+    )
+    if not latest or not latest[0]["retryable"]:
+        raise HTTPException(409, "Phoenix cannot retry this step. Review its details first.")
+    if latest[0]["stage"] not in {"repair_generation", "patch_validation"}:
+        raise HTTPException(409, "This step cannot be retried as a new fix suggestion.")
+    target = project_target(project)
+    if not transition_finding(
+        project,
+        fid,
+        "detected",
+        "repairing",
+        repair_status="generating",
+        error_stage=None,
+        error_message=None,
+        retryable=0,
+    ):
+        raise HTTPException(409, "This security issue is already being handled.")
+    record_attempt(
+        project,
+        fid,
+        "repair_generation",
+        "queued",
+        f"{actor} asked Phoenix to try a new fix suggestion.",
+        "Phoenix will keep the existing security issue and add the new attempt to its history.",
+    )
+    tasks.add_task(retry_repair, project, target, fid)
+    return {"ok": True, "status": "queued", "message": "Phoenix is trying again."}
 
 @app.post("/projects/{project}/findings/{fid}/approve")
 def approve(project: str, fid: int, actor: str = Depends(admin)):
@@ -231,63 +296,121 @@ def approve(project: str, fid: int, actor: str = Depends(admin)):
         project, fid, "awaiting_approval", "applying",
         decision_by=actor, decision_at=decision_at, application_status="applying",
     ):
-        rows = query("SELECT id FROM findings WHERE id=? AND project=?", (fid, project))
+        rows = query("SELECT status FROM findings WHERE id=? AND project=?", (fid, project))
         if not rows:
-            raise HTTPException(404, "Finding not found")
-        raise HTTPException(409, "Finding is not awaiting approval")
+            raise HTTPException(404, "Security issue not found")
+        record_attempt(
+            project,
+            fid,
+            "approval",
+            "failed",
+            "This fix is not waiting for your approval.",
+            f"Current issue status: {rows[0]['status']}.",
+        )
+        raise HTTPException(409, "This fix is not waiting for your approval.")
 
-    log(project, f"Patch approved by {actor} at {decision_at:.3f}; application started for finding {fid}")
+    record_attempt(
+        project,
+        fid,
+        "approval",
+        "approved",
+        "You approved this fix. Phoenix is applying it now.",
+        f"Approved by {actor} at {decision_at:.3f}.",
+    )
     rows = query("SELECT * FROM findings WHERE id=? AND project=?", (fid, project))
     finding = rows[0]
+
+    def application_failure(summary, details, retryable=False, status="failed"):
+        transition_finding(
+            project,
+            fid,
+            "applying",
+            status,
+            application_status=status,
+            error_stage="patch_application",
+            error_message=summary,
+            retryable=int(retryable),
+        )
+        record_attempt(
+            project,
+            fid,
+            "patch_application",
+            status,
+            summary,
+            details,
+            retryable,
+        )
+
     try:
         path = target_file(finding["file"], project)
     except HTTPException as exc:
-        transition_finding(project, fid, "applying", "failed", application_status="failed")
-        log(project, f"Patch application rejected for finding {fid}: unsafe target path")
+        application_failure(
+            "Phoenix could not safely reach the target file.",
+            str(exc.detail),
+        )
         raise exc
     if not finding["patched"] or not finding["base_sha"] or not finding["original"]:
-        transition_finding(project, fid, "applying", "failed", application_status="failed")
-        log(project, f"Patch application failed for finding {fid}: proposal metadata is incomplete")
-        raise HTTPException(409, "Patch proposal is incomplete")
+        application_failure(
+            "This fix is incomplete and cannot be applied.",
+            "The saved proposal is missing its source, checksum, or replacement.",
+        )
+        raise HTTPException(409, "This fix is incomplete and cannot be applied.")
 
     try:
         original_bytes = path.read_bytes()
     except OSError as exc:
-        transition_finding(project, fid, "applying", "failed", application_status="failed")
-        log(project, f"Patch application failed for finding {fid}: {type(exc).__name__}")
-        raise HTTPException(500, "Could not safely read the target file") from None
+        application_failure(
+            "Phoenix could not read the target file, so nothing was applied.",
+            f"{type(exc).__name__}: {exc}",
+            retryable=True,
+        )
+        raise HTTPException(500, "Phoenix could not read the target file.") from None
     try:
         original_text = original_bytes.decode("utf-8")
     except UnicodeDecodeError:
-        transition_finding(project, fid, "applying", "failed", application_status="failed")
-        log(project, f"Patch application rejected for finding {fid}: target is not UTF-8")
-        raise HTTPException(409, "Target file is not valid UTF-8") from None
+        application_failure(
+            "Phoenix could not safely read this file format.",
+            "The target file is not valid UTF-8.",
+        )
+        raise HTTPException(409, "Phoenix could not safely read this file format.") from None
     if sha(original_text) != finding["base_sha"]:
-        transition_finding(project, fid, "applying", "failed", application_status="failed")
-        log(project, f"Patch application rejected for finding {fid}: target changed after verification")
-        raise HTTPException(409, "File changed since the patch was generated")
+        application_failure(
+            "The source file changed after this fix was tested. Nothing was applied.",
+            "The current file checksum does not match the saved proposal.",
+        )
+        raise HTTPException(409, "The source file changed after this fix was tested.") from None
     if original_text != finding["original"]:
-        transition_finding(project, fid, "applying", "failed", application_status="failed")
-        log(project, f"Patch application rejected for finding {fid}: stored source does not match target")
-        raise HTTPException(409, "Stored source does not match the current target")
+        application_failure(
+            "The source file no longer matches the version used to make this fix.",
+            "Saved original source differs from the current target.",
+        )
+        raise HTTPException(409, "The source file changed after this fix was tested.") from None
 
     mode = stat.S_IMODE(path.stat().st_mode)
     backup_root = BACKUP_ROOT.resolve()
     target = project_target(project)
     if backup_root == target or backup_root.is_relative_to(target):
-        transition_finding(project, fid, "applying", "failed", application_status="failed")
-        raise HTTPException(500, "Backup directory must be outside the local target")
+        application_failure(
+            "Phoenix could not create a safe backup location.",
+            "The backup directory is inside the local target.",
+        )
+        raise HTTPException(500, "Phoenix could not create a safe backup location.")
     backup = (backup_root / str(fid) / finding["file"]).resolve()
     if not backup.is_relative_to(backup_root):
-        transition_finding(project, fid, "applying", "failed", application_status="failed")
-        raise HTTPException(400, "Backup path is outside the configured backup directory")
+        application_failure(
+            "Phoenix could not create a safe backup location.",
+            "The resolved backup path is outside the configured backup directory.",
+        )
+        raise HTTPException(400, "Phoenix could not create a safe backup location.")
 
     try:
         write_backup(backup, original_bytes)
         if sha(path.read_text(encoding="utf-8")) != finding["base_sha"]:
-            transition_finding(project, fid, "applying", "failed", application_status="failed")
-            log(project, f"Patch application rejected for finding {fid}: target changed during approval")
-            raise HTTPException(409, "File changed during patch approval")
+            application_failure(
+                "The source file changed during approval. Nothing was applied.",
+                "The file checksum changed after the backup was written.",
+            )
+            raise HTTPException(409, "The source file changed during approval.")
         atomic_write(path, finding["patched"].encode("utf-8"), mode)
     except HTTPException:
         raise
@@ -306,36 +429,123 @@ def approve(project: str, fid: int, actor: str = Depends(admin)):
         except OSError:
             restored = False
         status = "rolled_back" if restored and current_bytes != original_bytes else "failed"
-        transition_finding(project, fid, "applying", status, application_status=status)
-        log(project, f"Patch application failed for finding {fid}: {type(exc).__name__}; status {status}")
-        raise HTTPException(500, "Could not safely apply the approved patch") from None
+        summary = (
+            "Phoenix could not apply the fix. The original file was restored."
+            if status == "rolled_back"
+            else "Phoenix could not apply the fix or confirm the original file was restored."
+        )
+        application_failure(summary, f"{type(exc).__name__}: {exc}", status=status)
+        raise HTTPException(500, summary) from None
 
     applied_at = time.time()
     transition_finding(
         project, fid, "applying", "applied",
         applied_at=applied_at, application_status="applied",
+        error_stage=None, error_message=None, retryable=0,
     )
-    log(project, f"Verified patch bytes applied atomically for finding {fid} at {applied_at:.3f}")
+    record_attempt(
+        project,
+        fid,
+        "patch_application",
+        "applied",
+        "The approved fix was applied. Phoenix saved a backup first.",
+        f"Applied atomically at {applied_at:.3f}; backup: {backup}.",
+    )
 
     try:
-        tests_passed, verification_report = verify(finding["patched"], finding["file"], target)
-        live_findings = scan(target)
-        semgrep_passed = not any(item["file"] == finding["file"] for item in live_findings)
-        verification_report += (
-            "\nOriginal target Semgrep rescan: "
-            + ("PASS (vulnerability no longer detected)" if semgrep_passed
-               else "FAIL (vulnerability still detected)")
+        verification = verify_stages(finding["patched"], finding["file"], target)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError) as exc:
+        verification = VerificationReport(
+            StageResult(
+                "failed",
+                f"Phoenix could not finish the safe tests ({type(exc).__name__}: {str(exc)[:500]}).",
+                retryable=True,
+            ),
+            StageResult(
+                "failed",
+                f"Phoenix could not finish the security rescan ({type(exc).__name__}: {str(exc)[:500]}).",
+                retryable=True,
+            ),
         )
-        verified = tests_passed and semgrep_passed
-    except Exception as exc:
-        verified = False
-        verification_report = f"Post-application verification failed: {type(exc).__name__}"
 
-    query("UPDATE findings SET logs=? WHERE id=? AND project=?", (verification_report, fid, project))
+    if verification.docker.passed:
+        record_attempt(
+            project, fid, "docker_verification", "passed",
+            "Safe tests passed in Docker.", verification.docker.details,
+        )
+    else:
+        record_attempt(
+            project, fid, "docker_verification", "failed",
+            "Safe tests did not pass.", verification.docker.details,
+            verification.docker.retryable,
+        )
+    if verification.semgrep.passed:
+        record_attempt(
+            project, fid, "semgrep_rescan", "passed",
+            "No matching security issues remain in the test copy.",
+            verification.semgrep.details,
+        )
+    else:
+        record_attempt(
+            project, fid, "semgrep_rescan", "failed",
+            "The security rescan did not confirm the fix.",
+            verification.semgrep.details,
+            verification.semgrep.retryable,
+        )
+
+    try:
+        live_findings = scan(target)
+        matching = [item for item in live_findings if item["file"] == finding["file"]]
+        live_semgrep = StageResult(
+            "failed" if matching else "passed",
+            "The security issue is still present in the project."
+            if matching
+            else "The updated project no longer has this security issue.",
+        )
+    except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError) as exc:
+        live_semgrep = StageResult(
+            "failed",
+            f"Phoenix could not rescan the updated project ({type(exc).__name__}: {str(exc)[:500]}).",
+            retryable=isinstance(exc, subprocess.TimeoutExpired),
+        )
+    record_attempt(
+        project,
+        fid,
+        "semgrep_rescan",
+        live_semgrep.result,
+        "The updated project no longer has this security issue."
+        if live_semgrep.passed
+        else "Phoenix could not confirm that the security issue is gone.",
+        live_semgrep.details,
+        live_semgrep.retryable,
+    )
+    verification_report = (
+        verification.text
+        + f"\nUpdated project rescan: {'PASS' if live_semgrep.passed else 'FAIL'}\n"
+        + live_semgrep.details
+    )
+    verified = verification.passed and live_semgrep.passed
     if verified:
-        transition_finding(project, fid, "applied", "verified", application_status="verified")
-        log(project, f"Post-application tests and Semgrep passed for finding {fid}")
-        return {"ok": True, "status": "verified", "verification": verification_report}
+        transition_finding(
+            project, fid, "applied", "verified",
+            application_status="verified", docker_status="passed",
+            semgrep_status="passed", logs=verification_report,
+            error_stage=None, error_message=None, retryable=0,
+        )
+        record_attempt(
+            project,
+            fid,
+            "patch_application",
+            "verified",
+            "The fix is applied and all checks passed.",
+            "The approved change passed Docker tests and the project security rescan.",
+        )
+        return {
+            "ok": True,
+            "status": "verified",
+            "message": "The fix was applied and all checks passed.",
+            "verification": verification_report,
+        }
 
     try:
         backup_bytes = backup.read_bytes()
@@ -347,12 +557,73 @@ def approve(project: str, fid: int, actor: str = Depends(admin)):
     except OSError:
         restored = False
     if restored:
-        transition_finding(project, fid, "applied", "rolled_back", application_status="rolled_back")
-        log(project, f"Post-application verification failed; original restored from backup for finding {fid}")
-        raise HTTPException(422, detail={"status": "rolled_back", "verification": verification_report})
-    transition_finding(project, fid, "applied", "failed", application_status="failed")
-    log(project, f"CRITICAL: verification failed and automatic rollback failed for finding {fid}")
-    raise HTTPException(500, detail={"status": "failed", "verification": verification_report})
+        failed_stage = (
+            "docker_verification" if not verification.docker.passed
+            else "semgrep_rescan"
+        )
+        failed_result = (
+            verification.docker if failed_stage == "docker_verification"
+            else live_semgrep if not live_semgrep.passed
+            else verification.semgrep
+        )
+        transition_finding(
+            project,
+            fid,
+            "applied",
+            "rolled_back",
+            application_status="rolled_back",
+            docker_status=verification.docker.result,
+            semgrep_status="failed" if not verification.semgrep.passed or not live_semgrep.passed else "passed",
+            logs=verification_report,
+            error_stage=failed_stage,
+            error_message=failed_result.details[:1000],
+            retryable=int(failed_result.retryable),
+        )
+        record_attempt(
+            project,
+            fid,
+            "patch_application",
+            "rolled_back",
+            "The fix did not pass its final checks. Phoenix restored the original file.",
+            "Rollback was confirmed using the saved backup.",
+        )
+        raise HTTPException(
+            422,
+            detail={
+                "status": "rolled_back",
+                "message": "The fix did not pass its final checks. The original file was restored.",
+                "verification": verification_report,
+            },
+        )
+    transition_finding(
+        project,
+        fid,
+        "applied",
+        "failed",
+        application_status="failed",
+        docker_status=verification.docker.result,
+        semgrep_status="failed" if not verification.semgrep.passed or not live_semgrep.passed else "passed",
+        logs=verification_report,
+        error_stage="patch_application",
+        error_message="Phoenix could not confirm that the original file was restored.",
+        retryable=0,
+    )
+    record_attempt(
+        project,
+        fid,
+        "patch_application",
+        "failed",
+        "Checks failed and Phoenix could not confirm the original file was restored.",
+        "Stop using the changed file and restore it from the saved backup before continuing.",
+    )
+    raise HTTPException(
+        500,
+        detail={
+            "status": "failed",
+            "message": "Phoenix could not confirm that the original file was restored.",
+            "verification": verification_report,
+        },
+    )
 
 @app.post("/projects/{project}/findings/{fid}/reject")
 def reject(project: str, fid: int, actor: str = Depends(admin)):
@@ -370,11 +641,90 @@ def reject(project: str, fid: int, actor: str = Depends(admin)):
 
 @app.post("/projects/{project}/findings/{fid}/retest")
 def retest(project: str, fid: int, actor: str = Depends(admin)):
-    """Runs the sandbox tests against the file as it is on disk now."""
-    rows = query("SELECT file FROM findings WHERE id=? AND project=?", (fid, project))
+    """Re-tests a saved proposal in a temporary copy without applying it."""
+    rows = query(
+        "SELECT file,patched,status FROM findings WHERE id=? AND project=?",
+        (fid, project),
+    )
     if not rows:
-        raise HTTPException(404, "No such finding")
-    path = target_file(rows[0]["file"], project)
-    passed, logs = verify(path.read_text(), rows[0]["file"], project_target(project))
-    log(project, f"Re-test requested by {actor} for {rows[0]['file']}: {'passed' if passed else 'failed'}")
-    return {"passed": passed, "logs": logs}
+        raise HTTPException(404, "Security issue not found")
+    if not rows[0]["patched"]:
+        raise HTTPException(409, "There is no saved fix to test yet.")
+    target = project_target(project)
+    try:
+        report = verify_stages(rows[0]["patched"], rows[0]["file"], target)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError) as exc:
+        report = VerificationReport(
+            StageResult(
+                "failed",
+                f"Phoenix could not finish the safe tests ({type(exc).__name__}: {str(exc)[:500]}).",
+                retryable=True,
+            ),
+            StageResult(
+                "failed",
+                f"Phoenix could not finish the security rescan ({type(exc).__name__}: {str(exc)[:500]}).",
+                retryable=True,
+            ),
+        )
+    for stage, result, summary in (
+        ("docker_verification", report.docker, "Safe tests passed in Docker."),
+        ("semgrep_rescan", report.semgrep, "No matching security issues remain."),
+    ):
+        record_attempt(
+            project,
+            fid,
+            stage,
+            result.result,
+            summary if result.passed else f"{summary} Phoenix needs another look.",
+            f"Requested by {actor}.\n{result.details}",
+            result.retryable,
+        )
+    failed_stage = (
+        "docker_verification" if not report.docker.passed else "semgrep_rescan"
+    )
+    failed_result = report.docker if failed_stage == "docker_verification" else report.semgrep
+    if report.passed and rows[0]["status"] in {"detected", "failed", "rolled_back"}:
+        transition_finding(
+            project,
+            fid,
+            rows[0]["status"],
+            "awaiting_approval",
+            application_status="awaiting_approval",
+            docker_status="passed",
+            semgrep_status="passed",
+            logs=report.text,
+            error_stage=None,
+            error_message=None,
+            retryable=0,
+        )
+        record_attempt(
+            project,
+            fid,
+            "approval",
+            "waiting",
+            "The fix passed its checks and is waiting for your approval.",
+            "Phoenix has not changed the target file. Your approval is still required.",
+        )
+    else:
+        query(
+            """UPDATE findings SET docker_status=?,semgrep_status=?,logs=?,
+                   error_stage=?,error_message=?,retryable=?
+               WHERE id=? AND project=?""",
+            (
+                report.docker.result,
+                report.semgrep.result,
+                report.text,
+                None if report.passed else failed_stage,
+                None if report.passed else failed_result.details[:1000],
+                0 if report.passed else int(failed_result.retryable),
+                fid,
+                project,
+            ),
+        )
+    return {
+        "passed": report.passed,
+        "docker": report.docker.result,
+        "semgrep": report.semgrep.result,
+        "message": "Both checks passed." if report.passed else "One or more checks did not pass.",
+        "logs": report.text,
+    }

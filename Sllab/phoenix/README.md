@@ -26,6 +26,8 @@ Requirements: Python 3.11+, Node.js 20 (the sample target has a native SQLite de
 
 Dashboard: <http://localhost:3001>
 
+To add your logo, place it at `dashboard/public/phoenix-logo.png`. Until then, the dashboard shows the Phoenix wordmark.
+
 Backend health: <http://localhost:8000/health>
 
 Backend API docs: <http://localhost:8000/docs>
@@ -34,9 +36,13 @@ The SQLite database remains at `backend/phoenix.db`; isolated repair backups are
 
 ## Register and scan a local project
 
-Open the dashboard, enter `PHOENIX_ADMIN_KEY`, then use **Projects → Add local target**. Enter a project name and an existing local directory path. Targets must be under `PHOENIX_TARGET_ROOT` (by default, the directory containing `Phoenix-Test-Website`), and contain `lib/` and `package.json`. Phoenix rejects paths inside or above its own product directory.
+Open the dashboard, enter `PHOENIX_ADMIN_KEY`, then choose **Projects → Add project**. Enter a project name and an existing local directory path. Targets must be under `PHOENIX_TARGET_ROOT` (by default, the directory containing `Phoenix-Test-Website`), and contain `lib/` and `package.json`. Phoenix rejects paths inside or above its own product directory.
 
-Choose **Scan source** to run the configured Semgrep rules on that local source checkout. Findings and scan history come from the backend database. Gemini repair is opt-in per new project and can be disabled or re-enabled from its project card; when enabled, matching function snippets may be sent to the configured Gemini API. The sample project stays enabled to preserve the existing workflow. With Gemini disabled, Phoenix stores the finding locally and does not request a proposal. The current repair validator is intentionally narrow: it only permits the existing SQL-injection repair shape in `lib/auth.mjs`. Proposals are checked, then tested in a disposable Docker container with networking disabled. A passing proposal still waits for explicit human approval. Approval rechecks the source hash, backs it up, applies it atomically, reruns tests and Semgrep, and rolls back if post-apply checks fail.
+Choose **Scan now** to check the local source files. Phoenix keeps the issue and each repair step in its local database. Gemini is off for new projects until you turn it on; when enabled, the matching function and issue details may be sent to Gemini. The sample project stays enabled to preserve the existing workflow. Phoenix waits up to 30 seconds for each Gemini request and makes up to three attempts for temporary network or server errors. It uses exponential backoff and follows the service's retry instructions. It does not retry authentication, model, or other permanent request errors.
+
+Phoenix checks a suggested fix before testing it in a temporary Docker container with internet access turned off. A fix that passes still waits for your approval. After approval, Phoenix checks that the original file has not changed, saves a backup, applies the change, then tests it again. If those final checks fail, Phoenix restores the backup. The current repair checks are intentionally narrow and only allow the existing SQL-injection repair shape in `lib/auth.mjs`.
+
+The **Testing** page keeps previous attempts and shows whether scanning, Gemini, fix checks, Docker tests, the security rescan, approval, or applying the fix failed. Technical details are expandable. When a temporary Gemini failure can be retried, you can ask Phoenix to try again; it updates the same issue instead of creating another one.
 
 `PHOENIX_TARGET` selects the default sample project; `PHOENIX_TARGET_ROOT` controls which local directories can be registered. Relative paths in `.env` resolve from `backend/`.
 
